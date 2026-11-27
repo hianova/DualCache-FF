@@ -1,37 +1,78 @@
-use crate::covopt_param;
 use core::sync::atomic::{AtomicU64, Ordering};
-#[doc = " PackedBlackjack holds tuning parameters for Cache Policy in a single atomic U64."]
-#[doc = " [ T0_Hit (16b) | T1_Hit (16b) | T2_Penalty (16b) | Warmup_Threshold (16b) ]"]
-#[repr(align(64))]
-#[repr(C)]
+use no_std_tool::CachePadded;
+
+/// Single cache-line atomic register packing four 16-bit promotion/warmup thresholds:
+/// `(t0_thresh, t1_thresh, t2_thresh, warmup_thresh)`.
 pub struct PackedBlackjack {
-    state: AtomicU64,
+    raw: CachePadded<AtomicU64>,
 }
+
 impl PackedBlackjack {
-    pub const fn new(t0_hit: u16, t1_hit: u16, t2_penalty: u16, warmup: u16) -> Self {
-        let packed = (t0_hit as u64) << 48
-            | (t1_hit as u64) << 32
-            | (t2_penalty as u64) << 16
-            | (warmup as u64);
+    /// Creates a new packed threshold register.
+    pub const fn new(
+        t0_thresh: u16,
+        t1_thresh: u16,
+        t2_thresh: u16,
+        warmup_thresh: u16,
+    ) -> Self {
         Self {
-            state: AtomicU64::new(packed),
+            raw: CachePadded::new(AtomicU64::new(Self::pack(
+                t0_thresh,
+                t1_thresh,
+                t2_thresh,
+                warmup_thresh,
+            ))),
         }
     }
+
     #[inline(always)]
-    pub fn load_params(&self) -> (u16, u16, u16, u16) {
-        let val = self.state.load(Ordering::Relaxed);
+    const fn pack(t0: u16, t1: u16, t2: u16, warmup: u16) -> u64 {
+        (t0 as u64)
+            | ((t1 as u64) << 16)
+            | ((t2 as u64) << 32)
+            | ((warmup as u64) << 48)
+    }
+
+    #[inline(always)]
+    const fn unpack(v: u64) -> (u16, u16, u16, u16) {
         (
-            (val >> covopt_param!("M_24_20", 48)) as u16,
-            ((val >> covopt_param!("M_25_21", 32)) & covopt_param!("M_25_27", 65535)) as u16,
-            ((val >> covopt_param!("M_26_21", 16)) & covopt_param!("M_26_27", 65535)) as u16,
-            (val & covopt_param!("M_27_19", 65535)) as u16,
+            v as u16,
+            (v >> 16) as u16,
+            (v >> 32) as u16,
+            (v >> 48) as u16,
         )
     }
-    pub fn store_params(&self, t0_hit: u16, t1_hit: u16, t2_penalty: u16, warmup: u16) {
-        let packed = (t0_hit as u64) << covopt_param!("M_31_40", 48)
-            | (t1_hit as u64) << covopt_param!("M_32_33", 32)
-            | (t2_penalty as u64) << covopt_param!("M_33_37", 16)
-            | (warmup as u64);
-        self.state.store(packed, Ordering::Relaxed);
+
+    /// Reads `(t0_thresh, t1_thresh, t2_thresh, warmup_thresh)` in a single relaxed load.
+    #[inline(always)]
+    pub fn load_params(&self) -> (u16, u16, u16, u16) {
+        Self::unpack(self.raw.load(Ordering::Relaxed))
+    }
+
+    /// Atomically replaces all four threshold parameters.
+    #[inline]
+    pub fn store_params(&self, t0: u16, t1: u16, t2: u16, warmup: u16) {
+        self.raw
+            .store(Self::pack(t0, t1, t2, warmup), Ordering::Release);
+    }
+
+    /// Atomically adjusts `t0_thresh` (clamped to `[1, u16::MAX]`) without dropping the other thresholds.
+    pub fn adjust_t0(&self, t0: u16) {
+        let _ = self
+            .raw
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let (_, t1, t2, warmup) = Self::unpack(cur);
+                Some(Self::pack(t0.max(1), t1, t2, warmup))
+            });
+    }
+
+    /// Atomically adjusts `t1_thresh` (clamped to `[1, u16::MAX]`).
+    pub fn adjust_t1(&self, t1: u16) {
+        let _ = self
+            .raw
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let (t0, _, t2, warmup) = Self::unpack(cur);
+                Some(Self::pack(t0, t1.max(1), t2, warmup))
+            });
     }
 }

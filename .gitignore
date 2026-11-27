@@ -1,8 +1,5 @@
 /target
 *.DS_Store
-flamegraph.svg
-profile.json
-cargo-flamegraph.trace
-.covopt/
-.agents/
-.covopt.toml
+*.profraw
+*.profdata
+Cargo.lock
