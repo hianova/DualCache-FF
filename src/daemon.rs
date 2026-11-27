@@ -1,4 +1,3 @@
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use no_std_tool::collections::BoundedQueue;
@@ -85,9 +84,4 @@ impl Drop for CacheDaemon {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// Boxed message queue capacity note: kept power-of-two (`4096`) for wait-free masking.
-pub fn _boxed_queue_for_docs() -> Box<BoundedQueue<DaemonMsg, 4096>> {
-    BoundedQueue::new_boxed()
 }

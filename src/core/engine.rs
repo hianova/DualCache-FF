@@ -294,10 +294,10 @@ where
         key: &K,
         domain: &QsbrDomain<M>,
         pin: &mut impl PinSource<M>,
-    ) {
+    ) -> bool {
         let raw = self.t0.load_raw(hash);
         if SlotHandle::from_u64(raw).is_none() {
-            return;
+            return false;
         }
         let matches = {
             let guard = pin.pin();
@@ -305,7 +305,9 @@ where
         };
         if matches && let Some(old) = self.t0.compare_clear(hash, raw) {
             self.slab.retire(old, domain);
+            return true;
         }
+        false
     }
 
     #[inline]
@@ -315,11 +317,11 @@ where
         key: &K,
         domain: &QsbrDomain<M>,
         pin: &mut impl PinSource<M>,
-    ) {
+    ) -> bool {
         let idx = self.t1.index(hash);
         let raw = self.t1.slot(idx).handle.load(Ordering::Acquire);
         if SlotHandle::from_u64(raw).is_none() {
-            return;
+            return false;
         }
         let matches = {
             let guard = pin.pin();
@@ -327,7 +329,9 @@ where
         };
         if matches && let Some(old) = self.t1.compare_clear(hash, raw) {
             self.slab.retire(old, domain);
+            return true;
         }
+        false
     }
 
     fn invalidate_t2<const M: usize>(
@@ -583,26 +587,26 @@ where
                 continue;
             }
 
-            let victim_way = self
-                .eviction
-                .select_victim(&hit_snapshot, &self.t2.clock_hand);
-            let slot = &ways[victim_way];
-            slot.tag.store(tag, Ordering::Relaxed);
-            slot.hits.store(1, Ordering::Relaxed);
-            let prev = slot.handle.swap(new_raw, Ordering::AcqRel);
-            if let Some(old) = SlotHandle::from_u64(prev) {
-                self.slab.retire(old, domain);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-            self.inserts.fetch_add(1, Ordering::Relaxed);
+            self.evict_victim_in_set(ways, tag, new_raw, &hit_snapshot, domain);
             let _ = attempt;
             return true;
         }
 
         // Fallback if contended across all retries: swap victim unconditionally.
-        let victim_way = self
-            .eviction
-            .select_victim(&[1u16; MAIN_WAYS], &self.t2.clock_hand);
+        self.evict_victim_in_set(ways, tag, new_raw, &[1u16; MAIN_WAYS], domain);
+        true
+    }
+
+    #[inline]
+    fn evict_victim_in_set<const M: usize>(
+        &self,
+        ways: &[crate::core::tiers::MainSlot],
+        tag: u16,
+        new_raw: u64,
+        hits: &[u16; MAIN_WAYS],
+        domain: &QsbrDomain<M>,
+    ) {
+        let victim_way = self.eviction.select_victim(hits, &self.t2.clock_hand);
         let slot = &ways[victim_way];
         slot.tag.store(tag, Ordering::Relaxed);
         slot.hits.store(1, Ordering::Relaxed);
@@ -612,7 +616,6 @@ where
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }
         self.inserts.fetch_add(1, Ordering::Relaxed);
-        true
     }
 
     /// Removes `key` from all global tiers (`T0`, `T1`, `T2`) and bumps `invalidate_epoch`.
@@ -623,34 +626,10 @@ where
         domain: &QsbrDomain<M>,
         pin: &mut impl PinSource<M>,
     ) -> bool {
-        let mut removed = false;
-        let t0_raw = self.t0.load_raw(hash);
-        if SlotHandle::from_u64(t0_raw).is_some() {
-            let matches = {
-                let guard = pin.pin();
-                self.read_entry(t0_raw, hash, key, &guard).is_some()
-            };
-            if matches && let Some(old) = self.t0.compare_clear(hash, t0_raw) {
-                self.slab.retire(old, domain);
-                removed = true;
-            }
-        }
-
-        let t1_raw = self.t1.slot(self.t1.index(hash)).handle.load(Ordering::Acquire);
-        if SlotHandle::from_u64(t1_raw).is_some() {
-            let matches = {
-                let guard = pin.pin();
-                self.read_entry(t1_raw, hash, key, &guard).is_some()
-            };
-            if matches && let Some(old) = self.t1.compare_clear(hash, t1_raw) {
-                self.slab.retire(old, domain);
-                removed = true;
-            }
-        }
-
-        if self.invalidate_t2(hash, key, domain, pin) {
-            removed = true;
-        }
+        let r0 = self.invalidate_t0(hash, key, domain, pin);
+        let r1 = self.invalidate_t1(hash, key, domain, pin);
+        let r2 = self.invalidate_t2(hash, key, domain, pin);
+        let removed = r0 || r1 || r2;
         if removed {
             self.bump_invalidate_epoch();
         }

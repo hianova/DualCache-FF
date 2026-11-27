@@ -34,14 +34,3 @@ impl CachePolicy for DefaultExponentialPolicy {
     const T1_THRESHOLD: u16 = 4;
     const T2_THRESHOLD: u16 = 1;
 }
-
-/// Conservative promotion policy suited to scan-heavy or uniform-key churn workloads.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct HighChurnPolicy;
-
-impl CachePolicy for HighChurnPolicy {
-    type Evict = DefaultEvictionPolicy;
-    const T0_THRESHOLD: u16 = 32;
-    const T1_THRESHOLD: u16 = 8;
-    const T2_THRESHOLD: u16 = 1;
-}

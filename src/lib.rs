@@ -20,7 +20,7 @@ pub mod daemon;
 pub use crate::core::blackjack::PackedBlackjack;
 pub use crate::core::config::{
     CachePolicy, DEFAULT_MAX_THREADS, DEFAULT_T0_CAP, DEFAULT_T1_CAP, DEFAULT_T2_CAP,
-    DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DefaultExponentialPolicy, HighChurnPolicy,
+    DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DefaultExponentialPolicy,
 };
 pub use crate::core::engine::{CacheEntry, CacheStatsSnapshot, DualCacheCore, GlobalHitTier, PinSource};
 pub use crate::core::policy::{DefaultEvictionPolicy, EvictionPolicy, RingClockLfuPolicy};
