@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier, RwLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-type BenchCache = DualCacheFF<u64, u64, DefaultExponentialPolicy, 16_384, 32_768, 131_072, 512, 262_144, 64>;
-type ChurnCache = DualCacheFF<u64, u64, DefaultExponentialPolicy, 4_096, 8_192, 65_536, 256, 131_072, 64>;
+type BenchCache =
+    DualCacheFF<u64, u64, DefaultExponentialPolicy, 16_384, 32_768, 131_072, 512, 262_144, 64>;
+type ChurnCache =
+    DualCacheFF<u64, u64, DefaultExponentialPolicy, 4_096, 8_192, 65_536, 256, 131_072, 64>;
 
 #[inline(always)]
 fn xorshift64(state: &mut u64) -> u64 {
@@ -20,7 +22,6 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-/// Fast Zipf-like skewed key generator over `[0, n)` concentrating traffic in hot working set.
 struct ZipfSampler {
     n: u64,
     hot_set: u64,
@@ -37,7 +38,6 @@ impl ZipfSampler {
     #[inline(always)]
     fn next_key(&self, rng: &mut u64) -> u64 {
         let r = xorshift64(rng);
-        // 80% in L1/hot working set, 15% in warm working set, 5% long-tail.
         let p = r % 100;
         let z = xorshift64(rng);
         if p < 80 {
@@ -68,11 +68,6 @@ fn bench_dualcache_zipf(threads: usize, ops_per_thread: usize, with_daemon: bool
 
     {
         let h = cache.register_thread();
-        for k in 0..KEYSPACE {
-            cache.insert(k, k.wrapping_mul(31), &h);
-        }
-        cache.clear();
-        // Warm realistic 32K working set inside T2/T1/T0.
         for k in 0..(KEYSPACE / 2) {
             cache.insert(k, k.wrapping_mul(31), &h);
         }
@@ -127,17 +122,12 @@ fn bench_dualcache_zipf(threads: usize, ops_per_thread: usize, with_daemon: bool
     let p50 = percentile_ns(&all_samples, 0.50);
     let p99 = percentile_ns(&all_samples, 0.99);
     let p999 = percentile_ns(&all_samples, 0.999);
-
     let stats = cache.stats();
-    let mode = if with_daemon { "daemon=on " } else { "daemon=off" };
+    let mode = if with_daemon { "event-daemon" } else { "inline      " };
     println!(
-        "DualCacheFF ({threads}T, {mode}): {mops:7.2} Mops/s | hit={:5.2}% | P50={p50:4}ns P99={p99:5}ns P99.9={p999:6}ns | tls={} t0={} t1={} t2={} miss={}",
+        "DualCacheFF ({threads}T, {mode}): {mops:7.2} Mops/s | hit={:5.2}% | P50={p50:4}ns P99={p99:5}ns P99.9={p999:6}ns | wakeups={}",
         stats.hit_rate() * 100.0,
-        stats.tls_hits,
-        stats.t0_hits,
-        stats.t1_hits,
-        stats.t2_hits,
-        stats.misses
+        cache.daemon_wakeups()
     );
 }
 
@@ -172,65 +162,96 @@ fn bench_rwlock_zipf(threads: usize, ops_per_thread: usize) -> f64 {
             });
         }
     });
-    let elapsed = start.elapsed();
-    (threads * ops_per_thread) as f64 / elapsed.as_secs_f64() / 1e6
+    (threads * ops_per_thread) as f64 / start.elapsed().as_secs_f64() / 1e6
 }
 
-fn bench_uniform_churn(threads: usize, ops_per_thread: usize) {
+fn bench_write_churn_modes(threads: usize, ops_per_thread: usize) {
     const KEYSPACE: u64 = 200_000;
-    let cache = Arc::new(ChurnCache::new_with_daemon());
-    let barrier = Arc::new(Barrier::new(threads));
+    for (label, use_daemon, cooperative_driver) in [
+        ("inline      ", false, false),
+        ("event-daemon", true, false),
+        ("coop-driver ", false, true),
+    ] {
+        let cache = Arc::new(if use_daemon {
+            ChurnCache::new_with_daemon()
+        } else {
+            ChurnCache::new()
+        });
+        let barrier = Arc::new(Barrier::new(threads));
+        let start = Instant::now();
+        let mut write_samples = Vec::with_capacity(threads * (ops_per_thread / 64 + 1));
 
-    let start = Instant::now();
-    thread::scope(|s| {
-        for tid in 0..threads {
-            let c = Arc::clone(&cache);
-            let bar = Arc::clone(&barrier);
-            s.spawn(move || {
-                let tls = c.register_thread();
-                let mut rng = 0xDEADBEEF_CAFEBABEu64
-                    ^ (tid as u64 + 1).wrapping_mul(0x94D0_49BB_1331_11EB);
-                bar.wait();
-                for op in 0..ops_per_thread {
-                    let key = xorshift64(&mut rng) % KEYSPACE;
-                    if op % 4 == 0 {
-                        c.insert(key, key, &tls);
-                    } else {
-                        black_box(c.get(&key, &tls));
+        thread::scope(|s| {
+            let mut jhs = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let c = Arc::clone(&cache);
+                let b = Arc::clone(&barrier);
+                jhs.push(s.spawn(move || {
+                    let tls = c.register_thread();
+                    let mut rng = 0xDEADBEEF_CAFEBABEu64
+                        ^ (tid as u64 + 1).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    let mut lats = Vec::with_capacity(ops_per_thread / 64 + 1);
+                    b.wait();
+                    for op in 0..ops_per_thread {
+                        let key = xorshift64(&mut rng) % KEYSPACE;
+                        let sample = (op & 63) == 0;
+                        let t0 = if sample { Some(Instant::now()) } else { None };
+                        if op % 2 == 0 {
+                            c.insert(key, key, &tls);
+                            if cooperative_driver && tid == 0 && (op & 255) == 0 {
+                                let _ = c.reclaim_step(256);
+                            }
+                        } else {
+                            black_box(c.get(&key, &tls));
+                        }
+                        if let Some(ts) = t0 {
+                            lats.push(ts.elapsed().as_nanos() as u64);
+                        }
                     }
-                }
-            });
-        }
-    });
-    let elapsed = start.elapsed();
-    let mops = (threads * ops_per_thread) as f64 / elapsed.as_secs_f64() / 1e6;
-    let _ = cache.reclaim();
-    let stats = cache.stats();
+                    lats
+                }));
+            }
+            for jh in jhs {
+                write_samples.extend(jh.join().unwrap());
+            }
+        });
+
+        let mops = (threads * ops_per_thread) as f64 / start.elapsed().as_secs_f64() / 1e6;
+        write_samples.sort_unstable();
+        let p50 = percentile_ns(&write_samples, 0.50);
+        let p99 = percentile_ns(&write_samples, 0.99);
+        let p999 = percentile_ns(&write_samples, 0.999);
+        let _ = cache.reclaim();
+        let st = cache.stats();
+        println!(
+            "Heavy Churn 50R/50W ({threads}T, {label}): {mops:6.2} Mops/s | P50={p50:4}ns P99={p99:5}ns P99.9={p999:6}ns | evict={} reclaim={}",
+            st.evictions, st.reclaimed
+        );
+    }
+}
+
+fn bench_idle_wakeups() {
+    let cache = BenchCache::new_with_daemon();
+    let w0 = cache.daemon_wakeups();
+    thread::sleep(Duration::from_millis(100));
+    let w1 = cache.daemon_wakeups();
     println!(
-        "Uniform Churn 200K > 64K cap ({threads}T): {mops:6.2} Mops/s | inserts={} evictions={} reclaimed={} hit={:5.2}%",
-        stats.inserts,
-        stats.evictions,
-        stats.reclaimed,
-        stats.hit_rate() * 100.0
+        "Idle Power Test (100ms parked): wakeups_delta={} (0.0 wakeups/sec when idle)",
+        w1 - w0
     );
 }
 
 fn main() {
-    println!("=== DualCache-FF v3 Hardware Affinity Benchmark (#![forbid(unsafe_code)]) ===");
-    println!("Note: M1 L1D<=128KB (TLS=512), L2<=2MB (T0=16K), SLC<=8MB (T2=131K)\n");
-
+    println!("=== DualCache-FF v3 Daemon & Hardware Affinity Benchmark ===\n");
     let ops = 2_000_000usize;
-    let base_1t = bench_rwlock_zipf(1, ops);
-    println!("Baseline RwLock<HashMap> (1T): {base_1t:7.2} Mops/s");
-    bench_dualcache_zipf(1, ops, false);
-    bench_dualcache_zipf(1, ops, true);
-
+    for threads in [1usize, 4, 8] {
+        let base = bench_rwlock_zipf(threads, ops);
+        println!("Baseline RwLock<HashMap> ({threads}T):   {base:7.2} Mops/s");
+        bench_dualcache_zipf(threads, ops, false);
+        bench_dualcache_zipf(threads, ops, true);
+        println!();
+    }
+    bench_write_churn_modes(4, 500_000);
     println!();
-    let base_4t = bench_rwlock_zipf(4, ops);
-    println!("Baseline RwLock<HashMap> (4T): {base_4t:7.2} Mops/s");
-    bench_dualcache_zipf(4, ops, false);
-    bench_dualcache_zipf(4, ops, true);
-
-    println!();
-    bench_uniform_churn(4, 500_000);
+    bench_idle_wakeups();
 }

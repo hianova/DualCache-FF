@@ -105,6 +105,8 @@ mod ff_alloc {
         daemon: Mutex<Option<CacheDaemon>>,
         #[cfg(feature = "daemon")]
         daemon_active: AtomicBool,
+        #[cfg(feature = "daemon")]
+        daemon_pending: Arc<AtomicBool>,
     }
 
     impl<
@@ -160,6 +162,8 @@ mod ff_alloc {
                 daemon: Mutex::new(None),
                 #[cfg(feature = "daemon")]
                 daemon_active: AtomicBool::new(false),
+                #[cfg(feature = "daemon")]
+                daemon_pending: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -171,7 +175,7 @@ mod ff_alloc {
             cache
         }
 
-        /// Starts the background QSBR reclamation daemon if not already running.
+        /// Starts the event-driven QSBR reclamation daemon if not already running.
         #[cfg(feature = "daemon")]
         pub fn start_daemon(&self) {
             let mut guard = match self.daemon.lock() {
@@ -181,13 +185,24 @@ mod ff_alloc {
             if guard.is_some() {
                 return;
             }
+            self.daemon_pending.store(false, Ordering::Release);
             let anchor = Arc::clone(&self.anchor);
-            let daemon = CacheDaemon::spawn(move || {
+            let daemon = CacheDaemon::spawn(Arc::clone(&self.daemon_pending), move || {
                 let _ = anchor.domain.advance_epoch();
                 let _ = anchor.core.reclaim_step(&anchor.domain, 512);
             });
             *guard = Some(daemon);
             self.daemon_active.store(true, Ordering::Release);
+        }
+
+        /// Number of event wakeups executed by the background daemon (0 when idle).
+        #[cfg(feature = "daemon")]
+        pub fn daemon_wakeups(&self) -> u64 {
+            self.daemon
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|d| d.wakeups()))
+                .unwrap_or(0)
         }
 
         /// Stops and joins the background daemon thread cleanly.
@@ -290,6 +305,23 @@ mod ff_alloc {
             }
         }
 
+        /// Non-blocking bounded cooperative reclamation step driven by the caller/host engine.
+        #[inline]
+        pub fn reclaim_step(&self, budget: usize) -> usize {
+            if self
+                .reclaim_lock
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                let _ = self.anchor.domain.advance_epoch();
+                let reclaimed = self.anchor.core.reclaim_step(&self.anchor.domain, budget);
+                self.reclaim_lock.store(false, Ordering::Release);
+                reclaimed
+            } else {
+                0
+            }
+        }
+
         #[inline]
         fn maybe_reclaim_on_write(&self, op_count: u64) {
             if (op_count & 63) != 0 {
@@ -297,24 +329,15 @@ mod ff_alloc {
             }
             #[cfg(feature = "daemon")]
             if self.daemon_active.load(Ordering::Acquire) {
-                let guard = match self.daemon.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                if let Some(ref d) = *guard {
-                    d.notify_reclaim();
-                    return;
+                if !self.daemon_pending.swap(true, Ordering::AcqRel)
+                    && let Ok(guard) = self.daemon.try_lock()
+                    && let Some(ref d) = *guard
+                {
+                    d.unpark();
                 }
+                return;
             }
-            if self
-                .reclaim_lock
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                let _ = self.anchor.domain.advance_epoch();
-                let _ = self.anchor.core.reclaim_step(&self.anchor.domain, 256);
-                self.reclaim_lock.store(false, Ordering::Release);
-            }
+            let _ = self.reclaim_step(256);
         }
 
         /// Inserts or updates `(key, value)` in both the caller's TLS L1 cache and global `T2`.

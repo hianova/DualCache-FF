@@ -1,79 +1,79 @@
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
-use no_std_tool::collections::BoundedQueue;
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle, Thread};
 
-/// Asynchronous control/reclaim messages sent to the background [`CacheDaemon`].
-#[derive(Copy, Clone, Debug)]
-pub enum DaemonMsg {
-    TriggerReclaim,
-    Shutdown,
-}
-
-/// Safe RAII background daemon that advances QSBR epochs and sweeps retired slab entries.
-/// Dropping automatically signals shutdown and joins the worker thread.
+/// Lock-free, event-driven background daemon (`thread::park` / `unpark`) that advances QSBR
+/// epochs and sweeps retired slab entries only when notified by write batches.
+///
+/// Consumes **0 idle wakeups/sec** when idle and cleanly joins on `Drop`.
 pub struct CacheDaemon {
     running: Arc<AtomicBool>,
-    tx: Arc<BoundedQueue<DaemonMsg, 4096>>,
+    pending: Arc<AtomicBool>,
+    wakeups: Arc<AtomicU64>,
+    worker_thread: Thread,
     handle: Option<JoinHandle<()>>,
 }
 
 impl CacheDaemon {
-    /// Spawns a background daemon driven by the provided reclaim callback.
-    pub fn spawn<F>(mut on_tick: F) -> Self
+    /// Spawns a parked background daemon sharing `pending` with callers.
+    pub fn spawn<F>(pending: Arc<AtomicBool>, mut on_tick: F) -> Self
     where
         F: FnMut() + Send + 'static,
     {
         let running = Arc::new(AtomicBool::new(true));
-        let tx: Arc<BoundedQueue<DaemonMsg, 4096>> = Arc::from(BoundedQueue::new_boxed());
+        let wakeups = Arc::new(AtomicU64::new(0));
         let running_bg = Arc::clone(&running);
-        let rx_bg = Arc::clone(&tx);
+        let pending_bg = Arc::clone(&pending);
+        let wakeups_bg = Arc::clone(&wakeups);
 
         let handle = thread::spawn(move || {
             while running_bg.load(Ordering::Acquire) {
-                let mut saw_shutdown = false;
-                let mut processed = 0usize;
-                while processed < 64 {
-                    match rx_bg.pop() {
-                        Some(DaemonMsg::Shutdown) => {
-                            saw_shutdown = true;
-                            break;
-                        }
-                        Some(DaemonMsg::TriggerReclaim) => {
-                            processed += 1;
-                        }
-                        None => break,
-                    }
+                if pending_bg.swap(false, Ordering::AcqRel) {
+                    wakeups_bg.fetch_add(1, Ordering::Relaxed);
+                    on_tick();
+                    continue;
                 }
-                if saw_shutdown || !running_bg.load(Ordering::Acquire) {
-                    break;
-                }
-                on_tick();
-                if processed == 0 {
-                    thread::sleep(Duration::from_micros(250));
-                }
+                thread::park();
             }
-            on_tick();
+            if pending_bg.swap(false, Ordering::AcqRel) {
+                on_tick();
+            }
         });
+        let worker_thread = handle.thread().clone();
 
         Self {
             running,
-            tx,
+            pending,
+            wakeups,
+            worker_thread,
             handle: Some(handle),
         }
     }
 
-    /// Requests an asynchronous reclaim cycle in the background worker without blocking.
+    /// Coalesced lock-free wakeup signaling a reclaim pass without blocking writers.
     #[inline]
     pub fn notify_reclaim(&self) {
-        let _ = self.tx.push(DaemonMsg::TriggerReclaim);
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            self.worker_thread.unpark();
+        }
     }
 
-    /// Explicitly stops and joins the background worker thread.
+    /// Unparks the background worker directly when caller already flipped `pending`.
+    #[inline]
+    pub fn unpark(&self) {
+        self.worker_thread.unpark();
+    }
+
+    /// Total wakeup ticks executed by this daemon (0 while idle).
+    #[inline]
+    pub fn wakeups(&self) -> u64 {
+        self.wakeups.load(Ordering::Relaxed)
+    }
+
+    /// Explicitly signals shutdown, unparks, and joins the daemon thread cleanly.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
-        let _ = self.tx.push(DaemonMsg::Shutdown);
+        self.worker_thread.unpark();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

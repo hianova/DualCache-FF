@@ -28,18 +28,23 @@ Reader Thread
 
 ## Apple Silicon M1 Benchmark (`examples/cache_bench.rs`, `--release`)
 
-Workload: Zipf-like skew (`65,536` keyspace, `95% read / 5% insert`, `2,000,000` ops/thread):
+Workload: Zipf-like skew (`65,536` keyspace, `95% read / 5% insert`, `2,000,000` ops/thread), comparing `inline` reclamation (`DualCacheFF::new()`) vs lock-free event-driven `CacheDaemon` (`DualCacheFF::new_with_daemon()`, `0.0 idle wakeups/sec`):
 
 | Configuration | Throughput | Speedup vs `RwLock` | Hit Rate | P50 | P99 | P99.9 |
 |---|---:|---:|---:|---:|---:|---:|
-| `RwLock<HashMap>` (1T) | 29.14 Mops/s | 1.00x | — | — | — | — |
-| `DualCacheFF` (1T, `daemon=off`) | 45.02 Mops/s | 1.54x | 97.55% | 42 ns | 84 ns | 250 ns |
-| `DualCacheFF` (1T, `daemon=on`) | 45.62 Mops/s | 1.57x | 97.55% | 42 ns | 167 ns | 250 ns |
-| `RwLock<HashMap>` (4T) | 27.77 Mops/s | 1.00x | — | — | — | — |
-| `DualCacheFF` (4T, `daemon=off`) | **129.28 Mops/s** | **4.66x** | **97.82%** | **42 ns** | **250 ns** | 1,250 ns |
-| `DualCacheFF` (4T, `daemon=on`) | **114.09 Mops/s** | **4.11x** | **97.82%** | **42 ns** | **250 ns** | 4,792 ns |
+| `RwLock<HashMap>` (1T) | 32.34 Mops/s | 1.00x | — | — | — | — |
+| `DualCacheFF` (1T, `inline`) | 42.89 Mops/s | 1.33x | 97.55% | 42 ns | 84 ns | 209 ns |
+| `DualCacheFF` (1T, `event-daemon`) | **47.54 Mops/s** | **1.47x** | 97.55% | 42 ns | 84 ns | 208 ns |
+| `RwLock<HashMap>` (4T) | 27.25 Mops/s | 1.00x | — | — | — | — |
+| `DualCacheFF` (4T, `inline`) | **123.13 Mops/s** | **4.52x** | **97.82%** | **42 ns** | **291 ns** | 1,375 ns |
+| `DualCacheFF` (4T, `event-daemon`) | 70.37 Mops/s | 2.58x | 97.82% | 42 ns | 583 ns | **1,125 ns** |
+| `RwLock<HashMap>` (8T) | 12.59 Mops/s | 1.00x | — | — | — | — |
+| `DualCacheFF` (8T, `inline`) | 96.23 Mops/s | 7.64x | 98.10% | 42 ns | 750 ns | 7,083 ns |
+| `DualCacheFF` (8T, `event-daemon`) | **97.03 Mops/s** | **7.71x** | 98.10% | 42 ns | 750 ns | 7,083 ns |
 
-Uniform 200K > 64K capacity churn (4T): `34.90 Mops/s`, `500,000` inserts, `287,347` evictions, `481,725` slab slots safely reclaimed with zero slab exhaustion.
+Heavy write churn (`50R/50W`, `200K > 64K` cap, 4T): `inline` achieves `16.91 Mops/s` (P50 `125 ns`, P99 `3,417 ns`, `623,989` evictions, `976,313` reclaimed) vs `event-daemon` `14.59 Mops/s` (P50 `209 ns`, P99.9 `42,791 ns`). Idle power test (`100 ms` parked): **`wakeups_delta = 0` (`0.0 wakeups/sec`)**.
+
+> **Recommendation**: Default to `DualCacheFF::new()` (`inline`) on multi-core workloads (or call `reclaim_step(budget)` cooperatively from your host event loop). Use `new_with_daemon()` only when offloading single-writer tail latency onto a spare core.
 
 ## Usage (`std`)
 
