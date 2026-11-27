@@ -21,6 +21,10 @@ ahash = { version = "0.8", default-features = false }
 name = "cache_bench"
 required-features = ["std"]
 
+[[example]]
+name = "llm_kv_bench"
+required-features = ["std"]
+
 [lints.rust]
 warnings = "deny"
 

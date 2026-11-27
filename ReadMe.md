@@ -46,6 +46,28 @@ Heavy write churn (`50R/50W`, `200K > 64K` cap, 4T): `inline` achieves `16.91 Mo
 
 > **Recommendation**: Default to `DualCacheFF::new()` (`inline`) on multi-core workloads (or call `reclaim_step(budget)` cooperatively from your host event loop). Use `new_with_daemon()` only when offloading single-writer tail latency onto a spare core.
 
+## Unified-Memory LLM Paged KV-Cache (`src/kv_prefix.rs`, `examples/llm_kv_bench.rs`)
+
+`PrefixKvCache` wraps `DualCacheFF` (`TLS -> T0 -> T1 -> T2`) with `#![no_std]` + `#![forbid(unsafe_code)]`, tenant-isolated rolling prefix-tree keys (`KvBlockKey { prefix_hash, layer_id, block_idx }`, `PrefixHasher`), and phase-aware admission/pinning (`KvPhase::SharedPrefix`, `KvPhase::Decode`, `KvPhase::PrefillBurst`) backed by a lock-free 64 KB Bloom doorkeeper (`PrefixBloom`).
+
+**(a) Multi-Tenant Agent Shared-Prefix Zipfian Workload** (`16` tenants, `1,024` shared prefix blocks, `16,384` Zipfian decode blocks, `1,000,000` ops/thread, `--release`):
+
+| Configuration | Throughput | Speedup vs `Mutex<LRU>` | Hit Rate | P50 | P99 | P99.9 |
+|---|---:|---:|---:|---:|---:|---:|
+| `Mutex<LruCache>` (1T) | 7.51 Mops/s | 1.00x | 99.27% | 125 ns | 709 ns | 2,292 ns |
+| `PrefixKvCache` (1T) | **8.60 Mops/s** | **1.15x** | **99.28%** | 125 ns | 709 ns | 2,458 ns |
+| `Mutex<LruCache>` (4T) | 4.23 Mops/s | 1.00x | 99.41% | 84 ns | 48,042 ns | 535,000 ns |
+| `PrefixKvCache` (4T) | **31.23 Mops/s** | **7.38x** | **99.41%** | 84 ns | **667 ns** | **3,750 ns** |
+| `Mutex<LruCache>` (8T) | 3.94 Mops/s | 1.00x | 99.54% | 84 ns | 65,583 ns | 283,250 ns |
+| `PrefixKvCache` (8T) | **75.19 Mops/s** | **19.10x** | **99.54%** | **83 ns** | **708 ns** | **8,208 ns** |
+
+**(b) Phase-Aware Prefill-Burst vs Hot-Decode Scan-Resistance** (`65,536` cold `PrefillBurst` pages > `12,288` cache cap):
+
+| Engine | Prefix Preservation | Hot-Decode Preservation | Burst Throughput |
+|---|---:|---:|---:|
+| `PrefixKvCache` (`DualCacheFF`) | **98.73%** (`1011/1024`) | **100.00%** (`1024/1024`) | **5.90 Mops/s** |
+| `Mutex<LruCache>` (Baseline) | 0.00% (`0/1024`) | 0.00% (`0/1024`) | 5.31 Mops/s |
+
 ## Usage (`std`)
 
 ```rust
@@ -64,9 +86,11 @@ assert!(cache.remove(&42, &handle));
 
 ```sh
 cargo check --no-default-features
+cargo check --no-default-features --features alloc
 cargo check --target wasm32-unknown-unknown --no-default-features
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo +nightly miri test --all-features
 cargo run --release --example cache_bench --all-features
+cargo run --release --example llm_kv_bench
 ```

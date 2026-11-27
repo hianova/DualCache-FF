@@ -12,6 +12,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod core;
+pub mod kv_prefix;
 pub mod tls;
 
 #[cfg(feature = "daemon")]
@@ -24,8 +25,13 @@ pub use crate::core::config::{
 };
 pub use crate::core::engine::{CacheEntry, CacheStatsSnapshot, DualCacheCore, GlobalHitTier, PinSource};
 pub use crate::core::policy::{DefaultEvictionPolicy, EvictionPolicy, RingClockLfuPolicy};
+pub use crate::kv_prefix::{
+    KvBlockKey, KvCacheStats, KvPageHandle, KvPageMeta, KvPhase, PrefixHasher,
+};
 pub use crate::tls::TlsCache;
 
+#[cfg(feature = "alloc")]
+pub use crate::kv_prefix::{DefaultPrefixKvCache, KvTlsHandle, PrefixKvCache};
 #[cfg(feature = "alloc")]
 pub use crate::tls::TlsHandle;
 
