@@ -1,16 +1,14 @@
-//! Unified-Memory LLM Paged KV-Cache & Prefix Eviction Engine (`TLS -> T0 -> T1 -> T2`).
+//! Unified-Memory LLM Paged KV-Cache & Prefix Eviction Engine (Zero-Heuristic Single-Copy).
 //!
-//! Built strictly with `#![no_std]` and `#![forbid(unsafe_code)]`, wrapping [`DualCacheFF`]
-//! with phase-aware admission and pinning:
-//! - [`KvPhase::SharedPrefix`] blocks (system prompts, tool schemas, few-shot prefixes) are
-//!   pinned into an isolated `TLS -> T0 -> T1 -> T2` prefix hierarchy with a lock-free
-//!   64 KB Bloom doorkeeper (`PrefixBloom`) so cold prefill floods never evict hot prefixes.
-//! - [`KvPhase::Decode`] blocks follow the standard `TLS -> T0 -> T1 -> T2` promotion path.
-//! - [`KvPhase::PrefillBurst`] blocks bypass `TLS` and `T0`/`T1` and admit directly into `T2`
-//!   at minimum LFU weight (`hits = 1`), preserving both `SharedPrefix` and hot `Decode` sets.
+//! Built strictly with `#![no_std]` and `#![forbid(unsafe_code)]`, wrapping ONE single-copy
+//! [`DualCacheFF`] table with deterministic phase semantics:
+//! - [`KvPhase::SharedPrefix`]: pinned (`pin_count >= 1`, `priority = 2`), mathematically
+//!   non-evictable until explicitly unpinned/removed. Zero saturating Bloom filters, zero copies.
+//! - [`KvPhase::Decode`]: standard (`priority = 1`, `visited = true`), governed by read-silent
+//!   1-bit per-set CLOCK/SIEVE or exact Belady MIN lookahead (`insert_with_lookahead`).
+//! - [`KvPhase::PrefillBurst`]: ephemeral (`priority = 0`, `strict_priority = true`, `visited = false`),
+//!   bypasses TLS L1 and mathematically cannot evict `Decode` or `SharedPrefix` blocks.
 
-#[cfg(feature = "alloc")]
-use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::hash::Hash;
@@ -21,12 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use no_std_tool::CachePadded;
 
 #[cfg(feature = "alloc")]
-use crate::core::config::{
-    CachePolicy, DEFAULT_MAX_THREADS, DEFAULT_T0_CAP, DEFAULT_T1_CAP, DEFAULT_T2_CAP,
-    DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DefaultExponentialPolicy,
-};
-#[cfg(feature = "alloc")]
-use crate::core::tiers::boxed_array_with;
+use crate::core::config::{DEFAULT_MAX_THREADS, DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, EntryControl};
 #[cfg(feature = "alloc")]
 use crate::{DualCacheFF, TlsHandle};
 
@@ -43,10 +36,6 @@ const fn mix64(mut z: u64) -> u64 {
 }
 
 /// Exact prefix-tree key addressing a single KV-cache page for `(prefix_hash, layer_id, block_idx)`.
-///
-/// `prefix_hash` chains all ancestor token blocks plus the tenant root seed so shared prefixes
-/// across the same tenant collide intentionally onto the same key while distinct tenants remain
-/// strictly isolated.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KvBlockKey {
     pub prefix_hash: u64,
@@ -55,7 +44,6 @@ pub struct KvBlockKey {
 }
 
 impl KvBlockKey {
-    /// Constructs a [`KvBlockKey`] from a precomputed prefix hash, transformer layer, and block index.
     #[inline(always)]
     pub const fn new(prefix_hash: u64, layer_id: u16, block_idx: u32) -> Self {
         Self {
@@ -104,7 +92,6 @@ pub struct PrefixHasher {
 }
 
 impl PrefixHasher {
-    /// Initializes a prefix chain rooted at `tenant_id` for strict multi-tenant isolation.
     #[inline(always)]
     pub const fn new(tenant_id: u64) -> Self {
         Self {
@@ -113,7 +100,6 @@ impl PrefixHasher {
         }
     }
 
-    /// Resumes a prefix chain from an existing `parent_hash` and `next_block_idx`.
     #[inline(always)]
     pub const fn from_parent(parent_hash: u64, next_block_idx: u32) -> Self {
         Self {
@@ -122,7 +108,6 @@ impl PrefixHasher {
         }
     }
 
-    /// Appends one token block to the prefix chain and returns `(prefix_hash, block_idx)`.
     #[inline]
     pub fn push_block(&mut self, tokens: &[u32]) -> (u64, u32) {
         let idx = self.next_block_idx;
@@ -131,34 +116,31 @@ impl PrefixHasher {
         (self.hash, idx)
     }
 
-    /// Builds a [`KvBlockKey`] for the most recently pushed block at `layer_id`.
     #[inline(always)]
     pub const fn key_for_layer(&self, layer_id: u16, block_idx: u32) -> KvBlockKey {
         KvBlockKey::new(self.hash, layer_id, block_idx)
     }
 
-    /// Returns the current rolling prefix hash.
     #[inline(always)]
     pub const fn current_hash(&self) -> u64 {
         self.hash
     }
 
-    /// Returns the number of blocks pushed so far.
     #[inline(always)]
     pub const fn block_count(&self) -> u32 {
         self.next_block_idx
     }
 }
 
-/// Inference phase controlling admission tier and eviction/scan-resistance behavior.
+/// Inference phase controlling deterministic structural placement and eviction rights.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum KvPhase {
-    /// Shared system prompt, tool-schema, or few-shot prefix block (pinned against burst eviction).
+    /// Shared system prompt, tool-schema, or few-shot prefix block (hard pinned `pin_count >= 1`).
     SharedPrefix = 0,
-    /// Cold one-shot prefill burst block (T2-only scan-resistant admission; bypasses TLS).
+    /// Cold one-shot prefill burst block (`priority = 0`, `strict_priority = true`; bypasses TLS).
     PrefillBurst = 1,
-    /// Active streaming decode block (`TLS -> T0 -> T1 -> T2` promotion).
+    /// Active streaming decode block (`priority = 1`, read-silent CLOCK/SIEVE or lookahead).
     Decode = 2,
 }
 
@@ -176,7 +158,6 @@ pub struct KvPageMeta {
 }
 
 impl KvPageMeta {
-    /// Creates metadata for a unified-memory KV page.
     #[inline(always)]
     pub const fn new(
         page_id: u32,
@@ -197,21 +178,18 @@ impl KvPageMeta {
         }
     }
 
-    /// Sets the page reuse generation tag.
     #[inline(always)]
     pub const fn with_generation(mut self, generation: u32) -> Self {
         self.generation = generation;
         self
     }
 
-    /// Sets the parent prefix hash in the radix/prefix tree.
     #[inline(always)]
     pub const fn with_parent_hash(mut self, parent_hash: u64) -> Self {
         self.parent_hash = parent_hash;
         self
     }
 
-    /// Explicitly sets whether this page is phase-pinned.
     #[inline(always)]
     pub const fn with_pinned(mut self, pinned: bool) -> Self {
         self.pinned = pinned;
@@ -227,75 +205,62 @@ pub struct KvPageHandle {
 }
 
 impl KvPageHandle {
-    /// Returns the physical page ID in the unified-memory KV pool.
     #[inline(always)]
     pub const fn page_id(&self) -> u32 {
         self.meta.page_id
     }
 
-    /// Returns the page generation tag.
     #[inline(always)]
     pub const fn generation(&self) -> u32 {
         self.meta.generation
     }
 
-    /// Returns the owning tenant identifier.
     #[inline(always)]
     pub const fn tenant_id(&self) -> u64 {
         self.meta.tenant_id
     }
 
-    /// Returns the byte offset inside the unified-memory buffer.
     #[inline(always)]
     pub const fn unified_offset(&self) -> u64 {
         self.meta.unified_offset
     }
 
-    /// Returns the number of valid tokens stored on this page.
     #[inline(always)]
     pub const fn token_count(&self) -> u16 {
         self.meta.token_count
     }
 
-    /// Returns the page's admission phase.
     #[inline(always)]
     pub const fn phase(&self) -> KvPhase {
         self.meta.phase
     }
 
-    /// Returns `true` if this page is pinned in the shared-prefix tier.
     #[inline(always)]
     pub const fn is_pinned(&self) -> bool {
         self.meta.pinned
     }
 }
 
-/// Aggregated statistics across the shared-prefix tier, streaming tier, and phase counters.
+/// Aggregated statistics across reads, phase-tagged admissions, evictions, and pin guards.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct KvCacheStats {
     pub tls_hits: u64,
-    pub t0_hits: u64,
-    pub t1_hits: u64,
-    pub t2_hits: u64,
-    pub prefix_hits: u64,
-    pub stream_hits: u64,
+    pub global_hits: u64,
     pub misses: u64,
     pub prefix_inserts: u64,
     pub decode_inserts: u64,
     pub burst_inserts: u64,
-    pub promotions: u64,
     pub evictions: u64,
+    pub pin_rejects: u64,
     pub reclaimed: u64,
 }
 
 impl KvCacheStats {
-    /// Total read hits across all tiers (`TLS + T0 + T1 + T2`).
     #[inline(always)]
     pub const fn total_hits(&self) -> u64 {
-        self.tls_hits + self.t0_hits + self.t1_hits + self.t2_hits
+        self.tls_hits + self.global_hits
     }
 
-    /// Overall read hit rate in `[0.0, 1.0]`.
     #[inline]
     pub fn hit_rate(&self) -> f64 {
         let hits = self.total_hits();
@@ -311,51 +276,6 @@ impl KvCacheStats {
 #[cfg(feature = "alloc")]
 mod kv_alloc {
     use super::*;
-
-    const PREFIX_BLOOM_WORDS: usize = 8192;
-
-    #[inline(always)]
-    const fn bloom_word_and_mask(key: &KvBlockKey) -> (usize, u64) {
-        let h = mix64(
-            key.prefix_hash
-                ^ (key.layer_id as u64).wrapping_mul(SPLITMIX_GAMMA)
-                ^ (key.block_idx as u64).wrapping_mul(SPLITMIX_M1),
-        );
-        let word = (h as usize) & (PREFIX_BLOOM_WORDS - 1);
-        let b0 = (h >> 13) & 63;
-        let b1 = (h >> 19) & 63;
-        (word, (1u64 << b0) | (1u64 << b1))
-    }
-
-    struct PrefixBloom {
-        words: Box<[AtomicU64; PREFIX_BLOOM_WORDS]>,
-    }
-
-    impl PrefixBloom {
-        fn new() -> Self {
-            Self {
-                words: boxed_array_with(|| AtomicU64::new(0)),
-            }
-        }
-
-        #[inline(always)]
-        fn mark(&self, key: &KvBlockKey) {
-            let (word, mask) = bloom_word_and_mask(key);
-            self.words[word].fetch_or(mask, Ordering::Release);
-        }
-
-        #[inline(always)]
-        fn might_contain(&self, key: &KvBlockKey) -> bool {
-            let (word, mask) = bloom_word_and_mask(key);
-            (self.words[word].load(Ordering::Acquire) & mask) == mask
-        }
-
-        fn clear(&self) {
-            for w in self.words.iter() {
-                w.store(0, Ordering::Release);
-            }
-        }
-    }
 
     struct PhaseShard {
         prefix_inserts: AtomicU64,
@@ -373,106 +293,68 @@ mod kv_alloc {
         }
     }
 
-    /// Per-thread RAII handle for [`PrefixKvCache`] holding isolated L1 TLS caches and QSBR slots.
+    /// Per-thread RAII handle for [`PrefixKvCache`] owning one L1 TLS cache and QSBR slot.
     pub struct KvTlsHandle<
         const TLS_CAP: usize = DEFAULT_TLS_CAP,
         const MAX_THREADS: usize = DEFAULT_MAX_THREADS,
     > {
-        prefix: TlsHandle<KvBlockKey, KvPageMeta, TLS_CAP, MAX_THREADS>,
-        stream: TlsHandle<KvBlockKey, KvPageMeta, TLS_CAP, MAX_THREADS>,
+        inner: TlsHandle<KvBlockKey, KvPageMeta, TLS_CAP, MAX_THREADS>,
     }
 
     impl<const TLS_CAP: usize, const MAX_THREADS: usize> KvTlsHandle<TLS_CAP, MAX_THREADS> {
         /// Total thread-local L1 cache hits observed by this handle.
         pub fn tls_hits(&self) -> u64 {
-            self.prefix.tls_hits() + self.stream.tls_hits()
+            self.inner.tls_hits()
         }
 
-        /// Clears both the prefix and streaming thread-local L1 caches for this thread.
+        /// Clears this thread's L1 cache.
         pub fn clear_local(&self) {
-            self.prefix.clear_local();
-            self.stream.clear_local();
+            self.inner.clear_local();
         }
     }
 
-    /// Default prefix tier T0 capacity.
-    pub const DEFAULT_PREFIX_T0_CAP: usize = 4_096;
-    /// Default prefix tier T1 capacity.
-    pub const DEFAULT_PREFIX_T1_CAP: usize = 8_192;
-    /// Default prefix tier T2 capacity.
-    pub const DEFAULT_PREFIX_T2_CAP: usize = 32_768;
-    /// Default prefix slab backing capacity.
-    pub const DEFAULT_PREFIX_TOTAL_CAP: usize = 65_536;
+    /// Default number of associative sets (`16,384 * 8 = 131,072` KV page slots).
+    pub const DEFAULT_KV_SETS: usize = 16_384;
+    /// Default associativity per set (`8`-way reduces prefix conflict rejects without extra tables).
+    pub const DEFAULT_KV_WAYS: usize = 8;
 
-    /// Phase-aware unified-memory LLM paged KV-cache wrapping [`DualCacheFF`] (`TLS -> T0 -> T1 -> T2`).
+    #[inline(always)]
+    const fn control_for_phase(meta: KvPageMeta, next_use_dist: u32) -> EntryControl {
+        match meta.phase {
+            KvPhase::SharedPrefix => EntryControl::pinned(2),
+            KvPhase::PrefillBurst => EntryControl::ephemeral(),
+            KvPhase::Decode => {
+                if meta.pinned {
+                    EntryControl::pinned(1)
+                } else {
+                    EntryControl::with_lookahead(1, next_use_dist)
+                }
+            }
+        }
+    }
+
+    /// Zero-heuristic single-copy unified-memory LLM paged KV-cache wrapping [`DualCacheFF`].
     pub struct PrefixKvCache<
-        P: CachePolicy + Send + Sync + 'static = DefaultExponentialPolicy,
-        const PREFIX_T0_CAP: usize = DEFAULT_PREFIX_T0_CAP,
-        const PREFIX_T1_CAP: usize = DEFAULT_PREFIX_T1_CAP,
-        const PREFIX_T2_CAP: usize = DEFAULT_PREFIX_T2_CAP,
-        const STREAM_T0_CAP: usize = DEFAULT_T0_CAP,
-        const STREAM_T1_CAP: usize = DEFAULT_T1_CAP,
-        const STREAM_T2_CAP: usize = DEFAULT_T2_CAP,
+        const SETS: usize = DEFAULT_KV_SETS,
+        const WAYS: usize = DEFAULT_KV_WAYS,
         const TLS_CAP: usize = DEFAULT_TLS_CAP,
-        const PREFIX_TOTAL_CAP: usize = DEFAULT_PREFIX_TOTAL_CAP,
-        const STREAM_TOTAL_CAP: usize = DEFAULT_TOTAL_CAP,
+        const TOTAL_CAP: usize = DEFAULT_TOTAL_CAP,
         const MAX_THREADS: usize = DEFAULT_MAX_THREADS,
     > {
-        prefix_cache: DualCacheFF<
-            KvBlockKey,
-            KvPageMeta,
-            P,
-            PREFIX_T0_CAP,
-            PREFIX_T1_CAP,
-            PREFIX_T2_CAP,
-            TLS_CAP,
-            PREFIX_TOTAL_CAP,
-            MAX_THREADS,
-        >,
-        stream_cache: DualCacheFF<
-            KvBlockKey,
-            KvPageMeta,
-            P,
-            STREAM_T0_CAP,
-            STREAM_T1_CAP,
-            STREAM_T2_CAP,
-            TLS_CAP,
-            STREAM_TOTAL_CAP,
-            MAX_THREADS,
-        >,
-        prefix_bloom: PrefixBloom,
+        cache: DualCacheFF<KvBlockKey, KvPageMeta, SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>,
         phase_shards: [CachePadded<PhaseShard>; MAX_THREADS],
     }
 
-    /// Convenience alias for [`PrefixKvCache`] using default capacities and [`DefaultExponentialPolicy`].
+    /// Convenience alias for [`PrefixKvCache`] using default capacities.
     pub type DefaultPrefixKvCache = PrefixKvCache;
 
     impl<
-        P: CachePolicy + Send + Sync + 'static,
-        const PREFIX_T0_CAP: usize,
-        const PREFIX_T1_CAP: usize,
-        const PREFIX_T2_CAP: usize,
-        const STREAM_T0_CAP: usize,
-        const STREAM_T1_CAP: usize,
-        const STREAM_T2_CAP: usize,
+        const SETS: usize,
+        const WAYS: usize,
         const TLS_CAP: usize,
-        const PREFIX_TOTAL_CAP: usize,
-        const STREAM_TOTAL_CAP: usize,
+        const TOTAL_CAP: usize,
         const MAX_THREADS: usize,
-    > Default
-        for PrefixKvCache<
-            P,
-            PREFIX_T0_CAP,
-            PREFIX_T1_CAP,
-            PREFIX_T2_CAP,
-            STREAM_T0_CAP,
-            STREAM_T1_CAP,
-            STREAM_T2_CAP,
-            TLS_CAP,
-            PREFIX_TOTAL_CAP,
-            STREAM_TOTAL_CAP,
-            MAX_THREADS,
-        >
+    > Default for PrefixKvCache<SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>
     {
         fn default() -> Self {
             Self::new()
@@ -480,156 +362,156 @@ mod kv_alloc {
     }
 
     impl<
-        P: CachePolicy + Send + Sync + 'static,
-        const PREFIX_T0_CAP: usize,
-        const PREFIX_T1_CAP: usize,
-        const PREFIX_T2_CAP: usize,
-        const STREAM_T0_CAP: usize,
-        const STREAM_T1_CAP: usize,
-        const STREAM_T2_CAP: usize,
+        const SETS: usize,
+        const WAYS: usize,
         const TLS_CAP: usize,
-        const PREFIX_TOTAL_CAP: usize,
-        const STREAM_TOTAL_CAP: usize,
+        const TOTAL_CAP: usize,
         const MAX_THREADS: usize,
-    >
-        PrefixKvCache<
-            P,
-            PREFIX_T0_CAP,
-            PREFIX_T1_CAP,
-            PREFIX_T2_CAP,
-            STREAM_T0_CAP,
-            STREAM_T1_CAP,
-            STREAM_T2_CAP,
-            TLS_CAP,
-            PREFIX_TOTAL_CAP,
-            STREAM_TOTAL_CAP,
-            MAX_THREADS,
-        >
+    > PrefixKvCache<SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>
     {
-        /// Creates a new phase-aware [`PrefixKvCache`] with inline bounded QSBR reclamation.
+        /// Creates a new zero-heuristic [`PrefixKvCache`] with inline bounded QSBR reclamation.
         pub fn new() -> Self {
             Self {
-                prefix_cache: DualCacheFF::new(),
-                stream_cache: DualCacheFF::new(),
-                prefix_bloom: PrefixBloom::new(),
+                cache: DualCacheFF::new(),
                 phase_shards: [const { CachePadded::new(PhaseShard::new()) }; MAX_THREADS],
             }
         }
 
-        /// Creates a new [`PrefixKvCache`] with background QSBR reclamation daemons enabled.
+        /// Creates a new [`PrefixKvCache`] with the background QSBR reclamation daemon enabled.
         #[cfg(feature = "daemon")]
         pub fn new_with_daemon() -> Self {
             Self {
-                prefix_cache: DualCacheFF::new_with_daemon(),
-                stream_cache: DualCacheFF::new_with_daemon(),
-                prefix_bloom: PrefixBloom::new(),
+                cache: DualCacheFF::new_with_daemon(),
                 phase_shards: [const { CachePadded::new(PhaseShard::new()) }; MAX_THREADS],
             }
         }
 
-        /// Starts background QSBR reclamation daemons on both tiers if not already running.
         #[cfg(feature = "daemon")]
         pub fn start_daemon(&self) {
-            self.prefix_cache.start_daemon();
-            self.stream_cache.start_daemon();
+            self.cache.start_daemon();
         }
 
-        /// Stops background QSBR reclamation daemons cleanly.
         #[cfg(feature = "daemon")]
         pub fn stop_daemon(&self) {
-            self.prefix_cache.stop_daemon();
-            self.stream_cache.stop_daemon();
+            self.cache.stop_daemon();
         }
 
-        /// Registers the calling thread and returns a [`KvTlsHandle`].
-        ///
-        /// Panics if more than `MAX_THREADS` handles are simultaneously alive.
         pub fn register_thread(&self) -> KvTlsHandle<TLS_CAP, MAX_THREADS> {
             self.try_register_thread()
                 .expect("PrefixKvCache MAX_THREADS worker slots exhausted")
         }
 
-        /// Fallibly registers a worker thread, returning `None` if all `MAX_THREADS` slots are busy.
         pub fn try_register_thread(&self) -> Option<KvTlsHandle<TLS_CAP, MAX_THREADS>> {
-            let prefix = self.prefix_cache.try_register_thread()?;
-            let stream = self.stream_cache.try_register_thread()?;
-            Some(KvTlsHandle { prefix, stream })
+            let inner = self.cache.try_register_thread()?;
+            Some(KvTlsHandle { inner })
         }
 
-        /// Inserts or updates a KV page using phase-aware admission (`SharedPrefix`, `Decode`, or `PrefillBurst`).
+        /// Inserts or updates a KV page using deterministic zero-heuristic phase control.
         #[inline]
         pub fn insert(
             &self,
             key: KvBlockKey,
-            mut meta: KvPageMeta,
+            meta: KvPageMeta,
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
-        ) {
-            let shard = &self.phase_shards[handle.stream.shard_idx];
+        ) -> bool {
+            self.insert_with_lookahead(key, meta, 0, handle)
+        }
+
+        /// Inserts a KV page with explicit Belady MIN `next_use_dist` lookahead from the scheduler.
+        #[inline]
+        pub fn insert_with_lookahead(
+            &self,
+            key: KvBlockKey,
+            mut meta: KvPageMeta,
+            next_use_dist: u32,
+            handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
+        ) -> bool {
+            if matches!(meta.phase, KvPhase::SharedPrefix) {
+                meta.pinned = true;
+            }
+            let control = control_for_phase(meta, next_use_dist);
+            let inserted = self.cache.insert_with_control(key, meta, control, &handle.inner);
+            let shard = &self.phase_shards[handle.inner.shard_idx];
             match meta.phase {
                 KvPhase::SharedPrefix => {
-                    meta.pinned = true;
-                    self.prefix_cache.insert(key, meta, &handle.prefix);
-                    self.prefix_bloom.mark(&key);
                     shard.prefix_inserts.fetch_add(1, Ordering::Relaxed);
                 }
                 KvPhase::Decode => {
-                    self.stream_cache.insert(key, meta, &handle.stream);
                     shard.decode_inserts.fetch_add(1, Ordering::Relaxed);
                 }
                 KvPhase::PrefillBurst => {
-                    // Cold prefill bursts admit directly into T2 with LFU weight=1 and bypass
-                    // TLS L1 + prefix_cache so hot shared prefixes and active decode blocks survive.
-                    let hash = self.stream_cache.core().hash_key(&key);
-                    let op_count = {
-                        let mut state = handle.stream.inner.borrow_mut();
-                        state.op_count = state.op_count.wrapping_add(1);
-                        let state_ref = &mut *state;
-                        state_ref.cache.remove(hash, &key);
-                        let _ = self.stream_cache.core().put(
-                            hash,
-                            key,
-                            meta,
-                            handle.stream.hooks.domain(),
-                            &mut state_ref.participant,
-                            Some(&mut state_ref.batch),
-                        );
-                        state_ref.op_count
-                    };
-                    if (op_count & 63) == 0 {
-                        let _ = self.stream_cache.reclaim_step(256);
-                    }
                     shard.burst_inserts.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            inserted
         }
 
-        /// Pins a shared system-prompt or tool-schema prefix page into the isolated prefix tier.
+        /// Explicitly pins a shared prefix page (`pin_count >= 1`, non-evictable).
         #[inline]
         pub fn pin_prefix(
             &self,
             key: KvBlockKey,
             mut meta: KvPageMeta,
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
-        ) {
+        ) -> bool {
             meta.phase = KvPhase::SharedPrefix;
             meta.pinned = true;
-            self.insert(key, meta, handle);
+            self.insert(key, meta, handle)
         }
 
-        /// Looks up a KV block across the shared-prefix tier and streaming tier (`TLS -> T0 -> T1 -> T2`).
+        /// Increments the non-evictable pin reference count of an active KV page.
+        #[inline]
+        pub fn pin_page(
+            &self,
+            key: &KvBlockKey,
+            handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
+        ) -> bool {
+            self.cache.pin(key, &handle.inner)
+        }
+
+        /// Decrements the pin reference count of a KV page, allowing eviction once `pin_count == 0`.
+        #[inline]
+        pub fn unpin_page(
+            &self,
+            key: &KvBlockKey,
+            handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
+        ) -> bool {
+            self.cache.unpin(key, &handle.inner)
+        }
+
+        /// Updates the Belady MIN next-use lookahead distance for a live KV page.
+        #[inline]
+        pub fn set_lookahead(
+            &self,
+            key: &KvBlockKey,
+            next_use_dist: u32,
+            handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
+        ) -> bool {
+            self.cache.set_lookahead(key, next_use_dist, &handle.inner)
+        }
+
+        /// Exact per-set version-validated lookup (`TLS -> Single-Copy Global Set`).
         #[inline]
         pub fn get(
             &self,
             key: &KvBlockKey,
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
         ) -> Option<KvPageHandle> {
-            if self.prefix_bloom.might_contain(key)
-                && let Some(meta) = self.prefix_cache.get(key, &handle.prefix)
-            {
-                return Some(KvPageHandle { key: *key, meta });
-            }
-            self.stream_cache
-                .get(key, &handle.stream)
+            self.cache
+                .get(key, &handle.inner)
+                .map(|meta| KvPageHandle { key: *key, meta })
+        }
+
+        /// Zero-set-touch L1 snapshot lookup for immutable content-addressed KV blocks,
+        /// invalidated in O(1) on `remove`/`clear`.
+        #[inline]
+        pub fn get_snapshot(
+            &self,
+            key: &KvBlockKey,
+            handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
+        ) -> Option<KvPageHandle> {
+            self.cache
+                .get_snapshot(key, &handle.inner)
                 .map(|meta| KvPageHandle { key: *key, meta })
         }
 
@@ -649,20 +531,15 @@ mod kv_alloc {
             }
         }
 
-        /// Linearizable lookup bypassing thread-local L1 caches (`T0 -> T1 -> T2` directly).
+        /// Linearizable lookup bypassing thread-local L1 cache.
         #[inline]
         pub fn get_consistent(
             &self,
             key: &KvBlockKey,
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
         ) -> Option<KvPageHandle> {
-            if self.prefix_bloom.might_contain(key)
-                && let Some(meta) = self.prefix_cache.get_consistent(key, &handle.prefix)
-            {
-                return Some(KvPageHandle { key: *key, meta });
-            }
-            self.stream_cache
-                .get_consistent(key, &handle.stream)
+            self.cache
+                .get_consistent(key, &handle.inner)
                 .map(|meta| KvPageHandle { key: *key, meta })
         }
 
@@ -689,22 +566,14 @@ mod kv_alloc {
             matched
         }
 
-        /// Removes `key` from both the shared-prefix and streaming tiers and invalidates TLS caches.
+        /// Removes `key` globally and invalidates all TLS L1 caches in O(1).
         pub fn remove(&self, key: &KvBlockKey, handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>) -> bool {
-            let r_prefix = if self.prefix_bloom.might_contain(key) {
-                self.prefix_cache.remove(key, &handle.prefix)
-            } else {
-                false
-            };
-            let r_stream = self.stream_cache.remove(key, &handle.stream);
-            r_prefix || r_stream
+            self.cache.remove(key, &handle.inner)
         }
 
-        /// Clears all cached KV pages and invalidates all thread-local L1 caches.
+        /// Clears all cached KV pages and invalidates all thread-local L1 caches in O(1).
         pub fn clear(&self) {
-            self.prefix_cache.clear();
-            self.stream_cache.clear();
-            self.prefix_bloom.clear();
+            self.cache.clear();
             for shard in &self.phase_shards {
                 shard.prefix_inserts.store(0, Ordering::Relaxed);
                 shard.decode_inserts.store(0, Ordering::Relaxed);
@@ -712,21 +581,18 @@ mod kv_alloc {
             }
         }
 
-        /// Performs a bounded cooperative QSBR reclamation step across both tiers.
         #[inline]
         pub fn reclaim_step(&self, budget: usize) -> usize {
-            self.prefix_cache.reclaim_step(budget) + self.stream_cache.reclaim_step(budget)
+            self.cache.reclaim_step(budget)
         }
 
-        /// Advances epochs and reclaims all retired slab entries across both tiers.
         pub fn reclaim(&self) -> usize {
-            self.prefix_cache.reclaim() + self.stream_cache.reclaim()
+            self.cache.reclaim()
         }
 
-        /// Returns aggregated hit, phase-admission, promotion, eviction, and reclamation statistics.
+        /// Returns aggregated hit, phase-admission, eviction, pin-reject, and reclamation stats.
         pub fn stats(&self) -> KvCacheStats {
-            let p = self.prefix_cache.stats();
-            let s = self.stream_cache.stats();
+            let s = self.cache.stats();
             let mut prefix_inserts = 0u64;
             let mut decode_inserts = 0u64;
             let mut burst_inserts = 0u64;
@@ -736,19 +602,15 @@ mod kv_alloc {
                 burst_inserts += shard.burst_inserts.load(Ordering::Relaxed);
             }
             KvCacheStats {
-                tls_hits: p.tls_hits + s.tls_hits,
-                t0_hits: p.t0_hits + s.t0_hits,
-                t1_hits: p.t1_hits + s.t1_hits,
-                t2_hits: p.t2_hits + s.t2_hits,
-                prefix_hits: p.total_hits(),
-                stream_hits: s.total_hits(),
+                tls_hits: s.tls_hits,
+                global_hits: s.global_hits,
                 misses: s.misses,
                 prefix_inserts,
                 decode_inserts,
                 burst_inserts,
-                promotions: p.promotions + s.promotions,
-                evictions: p.evictions + s.evictions,
-                reclaimed: p.reclaimed + s.reclaimed,
+                evictions: s.evictions,
+                pin_rejects: s.pin_rejects,
+                reclaimed: s.reclaimed,
             }
         }
     }
@@ -756,6 +618,5 @@ mod kv_alloc {
 
 #[cfg(feature = "alloc")]
 pub use kv_alloc::{
-    DEFAULT_PREFIX_T0_CAP, DEFAULT_PREFIX_T1_CAP, DEFAULT_PREFIX_T2_CAP, DEFAULT_PREFIX_TOTAL_CAP,
-    DefaultPrefixKvCache, KvTlsHandle, PrefixKvCache,
+    DEFAULT_KV_SETS, DEFAULT_KV_WAYS, DefaultPrefixKvCache, KvTlsHandle, PrefixKvCache,
 };

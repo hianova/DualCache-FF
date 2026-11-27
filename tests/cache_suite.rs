@@ -1,23 +1,20 @@
 #![forbid(unsafe_code)]
 
-use dualcache_ff::{
-    DefaultExponentialPolicy, DualCacheCore, DualCacheFF, RingClockLfuPolicy,
-};
+use dualcache_ff::{DualCacheCore, DualCacheFF, EntryControl};
 use no_std_tool::{LocalBatch, QsbrDomain};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-type SmallCache<K, V> = DualCacheFF<K, V, DefaultExponentialPolicy, 32, 64, 128, 16, 512, 16>;
+type SmallCache<K, V> = DualCacheFF<K, V, 32, 4, 16, 512, 16>;
 
 #[test]
-fn core_no_std_put_get_promote_evict_reclaim() {
+fn core_no_std_put_get_evict_reclaim_read_silent() {
     let domain: QsbrDomain<4> = QsbrDomain::new();
-    let core: DualCacheCore<u64, u64, DefaultExponentialPolicy, 16, 32, 64, 256> =
-        DualCacheCore::new(RingClockLfuPolicy);
+    let core: DualCacheCore<u64, u64, 16, 4, 256> = DualCacheCore::new();
     let mut worker = domain.register().unwrap();
     let mut batch: LocalBatch<8> = LocalBatch::new();
 
-    // Insert 5x T2 capacity to force repeated set-associative evictions and slab recycling.
+    // Insert 5x total set capacity (64 slots) to exercise deterministic 1-bit CLOCK/SIEVE eviction & recycling.
     for k in 0u64..320 {
         let h = core.hash_key(&k);
         assert!(core.put(h, k, k * 10, &domain, &mut worker, Some(&mut batch)));
@@ -27,54 +24,108 @@ fn core_no_std_put_get_promote_evict_reclaim() {
         }
     }
 
-    // Drain batch so all slots can be accounted for, then check reclamation + promotion.
     core.slab().drain_batch(&mut batch);
     assert!(core.core_stats().evictions > 0);
     assert!(core.core_stats().reclaimed > 0);
 
-    // Promote a hot key from T2 -> T1 -> T0 (default thresholds: 4 -> T1, 16 -> T0).
-    let hot = 319u64;
-    let h = core.hash_key(&hot);
-    assert!(core.put(h, hot, 9999, &domain, &mut worker, Some(&mut batch)));
-    for _ in 0..25 {
-        let res = core.get_global(h, &hot, &domain, &mut worker, Some(&mut batch));
-        assert_eq!(res.map(|(v, _)| v), Some(9999));
-    }
-    assert!(core.core_stats().promotions >= 2);
+    // Read-silent second-chance test: initial_visited=false -> first read sets visited=1; repeat read is silent.
+    let key = 9001u64;
+    let kh = core.hash_key(&key);
+    let cold_ctrl = EntryControl::standard().with_initial_visited(false);
+    assert!(core.put_with_control(kh, key, 90010, cold_ctrl, &domain, &mut worker, Some(&mut batch)));
+    assert_eq!(core.get_global(kh, &key, &mut worker).map(|(v, _)| v), Some(90010));
+    assert_eq!(core.get_global(kh, &key, &mut worker).map(|(v, _)| v), Some(90010));
 
-    // Confirm it now resides in T0!
-    {
-        let guard = worker.pin();
-        assert_eq!(core.get_t0(h, &hot, &guard), Some(&9999));
-    }
-
-    assert!(core.remove(h, &hot, &domain, &mut worker));
+    assert!(core.remove(kh, &key, &domain, &mut worker));
     let _ = core.reclaim_all(&domain);
 }
 
 #[test]
-fn ff_tls_hit_and_remove_coherency() {
+fn ff_exact_versioned_tls_and_cross_thread_insert_coherency() {
     let cache = Arc::new(SmallCache::<u64, String>::new());
     let h1 = cache.register_thread();
     let h2 = cache.register_thread();
 
     cache.insert(42, "alpha".to_string(), &h1);
-    // Warm up h2's TLS L1 cache for key 42.
     assert_eq!(cache.get(&42, &h2).as_deref(), Some("alpha"));
     assert_eq!(cache.get(&42, &h2).as_deref(), Some("alpha"));
     assert!(h2.tls_hits() >= 1);
 
-    // Remove from h1 -> bumps invalidate_epoch -> h2 must see None immediately!
+    // Cross-thread overwrite must immediately invalidate h2's TLS slot via per-set version bump (zero stale reads).
+    cache.insert(42, "beta".to_string(), &h1);
+    assert_eq!(cache.get(&42, &h2).as_deref(), Some("beta"));
+
+    // Cross-thread remove -> bumps invalidate_epoch & set version -> immediate None on h2.
     assert!(cache.remove(&42, &h1));
     assert_eq!(cache.get(&42, &h2), None);
 
-    // Direct T0 warmup pin + clear coherency across threads.
-    cache.warmup(7, "pinned".to_string(), &h1);
-    assert_eq!(cache.get_consistent(&7, &h2).as_deref(), Some("pinned"));
-    assert_eq!(cache.get(&7, &h2).as_deref(), Some("pinned"));
+    // Explicit snapshot read works across non-removed keys and invalidates in O(1) on remove/clear.
+    assert!(cache.insert_pinned(7, "pinned".to_string(), 3, &h1));
+    assert_eq!(cache.get_snapshot(&7, &h2).as_deref(), Some("pinned"));
+    assert_eq!(cache.get_snapshot(&7, &h2).as_deref(), Some("pinned"));
 
     cache.clear();
     assert_eq!(cache.get(&7, &h2), None);
+    assert_eq!(cache.get_snapshot(&7, &h2), None);
+    let _ = cache.reclaim();
+}
+
+#[test]
+fn hard_pin_invariant_and_priority_monotone_admission() {
+    // 1 associative set of 4 ways so all insertions collide onto set 0.
+    let cache: DualCacheFF<u64, u64, 1, 4, 16, 64, 8> = DualCacheFF::new();
+    let h = cache.register_thread();
+
+    // Fill all 4 ways with pinned keys.
+    for k in 0u64..4 {
+        assert!(cache.insert_pinned(k, k * 100, 2, &h));
+    }
+
+    // Inserting a 5th key MUST return false cleanly and never evict any pinned entry.
+    assert!(!cache.insert_with_control(99, 999, EntryControl::standard(), &h));
+    assert_eq!(cache.stats().pin_rejects, 1);
+    for k in 0u64..4 {
+        assert_eq!(cache.get_consistent(&k, &h), Some(k * 100));
+    }
+
+    // Unpin key 2; now key 99 cleanly evicts only unpinned key 2.
+    assert!(cache.unpin(&2, &h));
+    assert!(cache.insert_with_control(99, 999, EntryControl::standard(), &h));
+    assert_eq!(cache.get_consistent(&2, &h), None);
+    assert_eq!(cache.get_consistent(&99, &h), Some(999));
+
+    // Strict priority ephemeral burst (priority=0) must not evict remaining priority>=1 entries.
+    assert!(!cache.insert_with_control(500, 5000, EntryControl::ephemeral(), &h));
+    assert_eq!(cache.get_consistent(&500, &h), None);
+    assert_eq!(cache.get_consistent(&99, &h), Some(999));
+
+    let _ = cache.reclaim();
+}
+
+#[test]
+fn explicit_belady_min_lookahead_evicts_furthest() {
+    let cache: DualCacheFF<u64, u64, 1, 4, 16, 64, 8> = DualCacheFF::new();
+    let h = cache.register_thread();
+
+    // Known future distances: key 10@5, key 20@100 (furthest), key 30@12, key 40@25.
+    assert!(cache.insert_with_control(10, 10, EntryControl::with_lookahead(1, 5), &h));
+    assert!(cache.insert_with_control(20, 20, EntryControl::with_lookahead(1, 100), &h));
+    assert!(cache.insert_with_control(30, 30, EntryControl::with_lookahead(1, 12), &h));
+    assert!(cache.insert_with_control(40, 40, EntryControl::with_lookahead(1, 25), &h));
+
+    // Inserting key 50@3 must deterministically evict key 20 (furthest next-use distance = 100).
+    assert!(cache.insert_with_control(50, 50, EntryControl::with_lookahead(1, 3), &h));
+    assert_eq!(cache.get_consistent(&20, &h), None);
+    assert_eq!(cache.get_consistent(&10, &h), Some(10));
+    assert_eq!(cache.get_consistent(&30, &h), Some(30));
+    assert_eq!(cache.get_consistent(&40, &h), Some(40));
+    assert_eq!(cache.get_consistent(&50, &h), Some(50));
+
+    // Dynamically update lookahead distance on key 40 to 500 -> becomes next victim.
+    assert!(cache.set_lookahead(&40, 500, &h));
+    assert!(cache.insert_with_control(60, 60, EntryControl::with_lookahead(1, 2), &h));
+    assert_eq!(cache.get_consistent(&40, &h), None);
+    assert_eq!(cache.get_consistent(&60, &h), Some(60));
     let _ = cache.reclaim();
 }
 
@@ -119,7 +170,6 @@ fn ff_concurrent_zipf_stress_and_dynamic_worker_drops() {
     let threads = if cfg!(miri) { 2 } else { 4 };
     let ops = if cfg!(miri) { 40usize } else { 2000usize };
 
-    // Warm base keys.
     {
         let h = cache.register_thread();
         for k in 0..64u64 {
@@ -134,7 +184,6 @@ fn ff_concurrent_zipf_stress_and_dynamic_worker_drops() {
                 let mut state = 0x9E37_79B9_7F4A_7C15u64
                     ^ (tid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 for i in 0..ops {
-                    // Periodically drop & re-register TlsHandle to stress LocalBatch drain & QSBR offline!
                     let h = c.register_thread();
                     state ^= state >> 12;
                     state ^= state << 25;
@@ -158,16 +207,6 @@ fn ff_concurrent_zipf_stress_and_dynamic_worker_drops() {
     let _ = cache.reclaim();
 }
 
-#[test]
-fn blackjack_dynamic_thresholds() {
-    let cache = SmallCache::<u64, u64>::new();
-    let (t0, t1, t2, warmup) = cache.blackjack().load_params();
-    assert_eq!((t0, t1, t2, warmup), (16, 4, 1, 256));
-    cache.blackjack().adjust_t1(2);
-    cache.blackjack().adjust_t0(6);
-    assert_eq!(cache.blackjack().load_params(), (6, 2, 1, 256));
-}
-
 #[cfg(feature = "daemon")]
 #[test]
 fn ff_daemon_lifecycle_and_reclaim() {
@@ -179,7 +218,6 @@ fn ff_daemon_lifecycle_and_reclaim() {
             cache.insert(k, k + 1, &h);
         }
     }
-    // Cleanly stops and joins background daemon on stop/drop without hanging.
     cache.stop_daemon();
     cache.start_daemon();
     let _ = cache.reclaim();

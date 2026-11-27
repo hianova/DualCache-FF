@@ -1,21 +1,21 @@
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 use core::hash::Hash;
-use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use no_std_tool::sync::Backoff;
-use no_std_tool::{CachePadded, LocalBatch, QsbrDomain, QsbrGuard, QsbrParticipant, SlotHandle, TaggedSlab};
+use no_std_tool::{
+    CachePadded, LocalBatch, QsbrDomain, QsbrGuard, QsbrParticipant, SlotHandle, TaggedSlab,
+};
 
 #[cfg(feature = "alloc")]
 use no_std_tool::OwnedQsbrParticipant;
 
-use crate::core::blackjack::PackedBlackjack;
-use crate::core::config::{
-    CachePolicy, DEFAULT_T0_CAP, DEFAULT_T1_CAP, DEFAULT_T2_CAP, DEFAULT_TOTAL_CAP,
-    DefaultExponentialPolicy, MAIN_WAYS,
+use crate::core::config::{DEFAULT_SETS, DEFAULT_TOTAL_CAP, DEFAULT_WAYS, EntryControl};
+use crate::core::policy::{
+    VISITED_BIT, meta_dist, meta_from_control, meta_pin_count, meta_tag, meta_visited,
+    meta_with_dist, meta_with_pin, select_victim_in_set,
 };
-use crate::core::policy::EvictionPolicy;
-use crate::core::tiers::{HotTier, MainTier, WarmTier};
+use crate::core::tiers::{INSTALLING_RAW, SetTable};
 
 /// Fixed deterministic hash seeds so `#![no_std]` and `wasm32` targets operate without OS RNG.
 const HASH_SEED_K0: u64 = 0x1234_5678_9ABC_DEF0;
@@ -51,32 +51,22 @@ pub struct CacheEntry<K, V> {
     pub value: V,
 }
 
-/// Which global tier satisfied a `DualCacheCore` lookup.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum GlobalHitTier {
-    T0,
-    T1,
-    T2,
-}
-
 /// Cumulative observability counters across cache tiers and slab reclamation.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheStatsSnapshot {
     pub tls_hits: u64,
-    pub t0_hits: u64,
-    pub t1_hits: u64,
-    pub t2_hits: u64,
+    pub global_hits: u64,
     pub misses: u64,
     pub inserts: u64,
-    pub promotions: u64,
     pub evictions: u64,
+    pub pin_rejects: u64,
     pub reclaimed: u64,
 }
 
 impl CacheStatsSnapshot {
-    /// Total read hits across all tiers (`TLS + T0 + T1 + T2`).
+    /// Total read hits across L1 TLS and global set-associative storage.
     pub const fn total_hits(&self) -> u64 {
-        self.tls_hits + self.t0_hits + self.t1_hits + self.t2_hits
+        self.tls_hits + self.global_hits
     }
 
     /// Hit ratio in `[0.0, 1.0]` over all `get` operations.
@@ -91,64 +81,52 @@ impl CacheStatsSnapshot {
     }
 }
 
-/// Bare-metal (`#![no_std]`) multi-tier global cache engine built strictly with safe abstractions
-/// from `no_std_tool` (`TaggedSlab`, `QsbrDomain`, `CachePadded`).
+/// Bare-metal (`#![no_std]`) zero-heuristic single-copy concurrent cache engine built strictly
+/// with safe abstractions from `no_std_tool`.
 pub struct DualCacheCore<
     K,
     V,
-    P: CachePolicy = DefaultExponentialPolicy,
-    const T0_CAP: usize = DEFAULT_T0_CAP,
-    const T1_CAP: usize = DEFAULT_T1_CAP,
-    const T2_CAP: usize = DEFAULT_T2_CAP,
+    const SETS: usize = DEFAULT_SETS,
+    const WAYS: usize = DEFAULT_WAYS,
     const TOTAL_CAP: usize = DEFAULT_TOTAL_CAP,
 > {
     #[cfg(feature = "alloc")]
     slab: Box<TaggedSlab<CacheEntry<K, V>, TOTAL_CAP>>,
     #[cfg(not(feature = "alloc"))]
     slab: TaggedSlab<CacheEntry<K, V>, TOTAL_CAP>,
-    pub t0: HotTier<T0_CAP>,
-    pub t1: WarmTier<T1_CAP>,
-    pub t2: MainTier<T2_CAP, MAIN_WAYS>,
-    eviction: P::Evict,
-    pub blackjack: PackedBlackjack,
+    pub table: SetTable<SETS, WAYS>,
     hash_builder: ahash::RandomState,
     reclaim_cursor: CachePadded<AtomicUsize>,
     invalidate_epoch: CachePadded<AtomicU64>,
     inserts: CachePadded<AtomicU64>,
-    promotions: CachePadded<AtomicU64>,
     evictions: CachePadded<AtomicU64>,
+    pin_rejects: CachePadded<AtomicU64>,
     reclaimed: CachePadded<AtomicU64>,
-    _policy: PhantomData<P>,
 }
 
-impl<
-    K,
-    V,
-    P: CachePolicy,
-    const T0_CAP: usize,
-    const T1_CAP: usize,
-    const T2_CAP: usize,
-    const TOTAL_CAP: usize,
-> DualCacheCore<K, V, P, T0_CAP, T1_CAP, T2_CAP, TOTAL_CAP>
+impl<K, V, const SETS: usize, const WAYS: usize, const TOTAL_CAP: usize> Default
+    for DualCacheCore<K, V, SETS, WAYS, TOTAL_CAP>
 where
     K: Clone + Eq + Hash,
     V: Clone,
 {
-    /// Constructs a cache core using heap allocation under `alloc` (zero stack blowup).
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V, const SETS: usize, const WAYS: usize, const TOTAL_CAP: usize>
+    DualCacheCore<K, V, SETS, WAYS, TOTAL_CAP>
+where
+    K: Clone + Eq + Hash,
+    V: Clone,
+{
+    /// Constructs a single-copy cache core using heap allocation under `alloc`.
     #[cfg(feature = "alloc")]
-    pub fn new(eviction: P::Evict) -> Self {
+    pub fn new() -> Self {
         Self {
             slab: TaggedSlab::new_boxed(),
-            t0: HotTier::new(),
-            t1: WarmTier::new(),
-            t2: MainTier::new(),
-            eviction,
-            blackjack: PackedBlackjack::new(
-                P::T0_THRESHOLD,
-                P::T1_THRESHOLD,
-                P::T2_THRESHOLD,
-                256,
-            ),
+            table: SetTable::new(),
             hash_builder: ahash::RandomState::with_seeds(
                 HASH_SEED_K0,
                 HASH_SEED_K1,
@@ -158,28 +136,18 @@ where
             reclaim_cursor: CachePadded::new(AtomicUsize::new(0)),
             invalidate_epoch: CachePadded::new(AtomicU64::new(1)),
             inserts: CachePadded::new(AtomicU64::new(0)),
-            promotions: CachePadded::new(AtomicU64::new(0)),
             evictions: CachePadded::new(AtomicU64::new(0)),
+            pin_rejects: CachePadded::new(AtomicU64::new(0)),
             reclaimed: CachePadded::new(AtomicU64::new(0)),
-            _policy: PhantomData,
         }
     }
 
     /// Constructs a cache core inline for bare-metal `#![no_std]` without heap allocation.
     #[cfg(not(feature = "alloc"))]
-    pub fn new(eviction: P::Evict) -> Self {
+    pub fn new() -> Self {
         Self {
             slab: TaggedSlab::new(),
-            t0: HotTier::new(),
-            t1: WarmTier::new(),
-            t2: MainTier::new(),
-            eviction,
-            blackjack: PackedBlackjack::new(
-                P::T0_THRESHOLD,
-                P::T1_THRESHOLD,
-                P::T2_THRESHOLD,
-                256,
-            ),
+            table: SetTable::new(),
             hash_builder: ahash::RandomState::with_seeds(
                 HASH_SEED_K0,
                 HASH_SEED_K1,
@@ -189,10 +157,9 @@ where
             reclaim_cursor: CachePadded::new(AtomicUsize::new(0)),
             invalidate_epoch: CachePadded::new(AtomicU64::new(1)),
             inserts: CachePadded::new(AtomicU64::new(0)),
-            promotions: CachePadded::new(AtomicU64::new(0)),
             evictions: CachePadded::new(AtomicU64::new(0)),
+            pin_rejects: CachePadded::new(AtomicU64::new(0)),
             reclaimed: CachePadded::new(AtomicU64::new(0)),
-            _policy: PhantomData,
         }
     }
 
@@ -202,16 +169,22 @@ where
         &self.slab
     }
 
-    /// Computes the 64-bit hash used across all tiers.
+    /// Computes the deterministic 64-bit hash used to address sets and tags.
     #[inline(always)]
     pub fn hash_key(&self, key: &K) -> u64 {
         self.hash_builder.hash_one(key)
     }
 
-    /// Current global invalidation epoch checked by thread-local L1 caches on `remove`/`clear`.
+    /// Current global invalidation epoch bumped on `remove`/`clear` for O(1) snapshot invalidation.
     #[inline(always)]
     pub fn invalidate_epoch(&self) -> u64 {
         self.invalidate_epoch.load(Ordering::Acquire)
+    }
+
+    /// Current monotonicity version of the associative set owning `hash`.
+    #[inline(always)]
+    pub fn set_version(&self, hash: u64) -> u64 {
+        self.table.set(hash).version.load(Ordering::Acquire)
     }
 
     #[inline(always)]
@@ -256,7 +229,6 @@ where
         if allocated.is_some() {
             return allocated;
         }
-        // Note: caller must NOT hold a QsbrGuard here so this thread does not pin the epoch.
         let mut backoff = Backoff::new();
         let max_tries = if cfg!(feature = "std") { 128 } else { 16 };
         for attempt in 0..max_tries {
@@ -287,221 +259,52 @@ where
         None
     }
 
+    /// Wait-free read-silent lookup returning `(value, set_version)`.
+    ///
+    /// Performs zero atomic writes when the entry's `visited` bit is already `1`.
+    pub fn get_global<const M: usize>(
+        &self,
+        hash: u64,
+        key: &K,
+        pin: &mut impl PinSource<M>,
+    ) -> Option<(V, u64)> {
+        let set = self.table.set(hash);
+        let tag = SetTable::<SETS, WAYS>::hash_tag(hash);
+        let guard = pin.pin();
+
+        for _ in 0..4 {
+            let ver = set.version.load(Ordering::Acquire);
+            let mut saw_installing = false;
+            for slot in &set.slots {
+                let raw = slot.handle.load(Ordering::Acquire);
+                if raw == INSTALLING_RAW {
+                    saw_installing = true;
+                    continue;
+                }
+                if SlotHandle::from_u64(raw).is_none() {
+                    continue;
+                }
+                let meta = slot.meta.load(Ordering::Relaxed);
+                if meta_tag(meta) != tag {
+                    continue;
+                }
+                if let Some((_, entry)) = self.read_entry(raw, hash, key, &guard) {
+                    if !meta_visited(meta) {
+                        slot.meta.fetch_or(VISITED_BIT, Ordering::Relaxed);
+                    }
+                    return Some((entry.value.clone(), ver));
+                }
+            }
+            let ver_after = set.version.load(Ordering::Acquire);
+            if !saw_installing && ver == ver_after {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Inserts or updates `(key, value)` with standard zero-heuristic CLOCK/SIEVE control.
     #[inline]
-    fn invalidate_t0<const M: usize>(
-        &self,
-        hash: u64,
-        key: &K,
-        domain: &QsbrDomain<M>,
-        pin: &mut impl PinSource<M>,
-    ) -> bool {
-        let raw = self.t0.load_raw(hash);
-        if SlotHandle::from_u64(raw).is_none() {
-            return false;
-        }
-        let matches = {
-            let guard = pin.pin();
-            self.read_entry(raw, hash, key, &guard).is_some()
-        };
-        if matches && let Some(old) = self.t0.compare_clear(hash, raw) {
-            self.slab.retire(old, domain);
-            return true;
-        }
-        false
-    }
-
-    #[inline]
-    fn invalidate_t1<const M: usize>(
-        &self,
-        hash: u64,
-        key: &K,
-        domain: &QsbrDomain<M>,
-        pin: &mut impl PinSource<M>,
-    ) -> bool {
-        let idx = self.t1.index(hash);
-        let raw = self.t1.slot(idx).handle.load(Ordering::Acquire);
-        if SlotHandle::from_u64(raw).is_none() {
-            return false;
-        }
-        let matches = {
-            let guard = pin.pin();
-            self.read_entry(raw, hash, key, &guard).is_some()
-        };
-        if matches && let Some(old) = self.t1.compare_clear(hash, raw) {
-            self.slab.retire(old, domain);
-            return true;
-        }
-        false
-    }
-
-    fn invalidate_t2<const M: usize>(
-        &self,
-        hash: u64,
-        key: &K,
-        domain: &QsbrDomain<M>,
-        pin: &mut impl PinSource<M>,
-    ) -> bool {
-        let base = self.t2.set_base(hash);
-        let tag = MainTier::<T2_CAP, MAIN_WAYS>::hash_tag(hash);
-        let mut removed = false;
-        for slot in self.t2.set_slots(base) {
-            let raw = slot.handle.load(Ordering::Acquire);
-            if SlotHandle::from_u64(raw).is_none() || slot.tag.load(Ordering::Relaxed) != tag {
-                continue;
-            }
-            let matches = {
-                let guard = pin.pin();
-                self.read_entry(raw, hash, key, &guard).is_some()
-            };
-            if matches
-                && slot
-                    .handle
-                    .compare_exchange(
-                        raw,
-                        SlotHandle::EMPTY_RAW,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                if let Some(old) = SlotHandle::from_u64(raw) {
-                    self.slab.retire(old, domain);
-                }
-                removed = true;
-            }
-        }
-        removed
-    }
-
-    /// Reads directly from the hottest tier (`T0`) under an active QSBR guard.
-    #[inline]
-    pub fn get_t0<'g, const M: usize>(
-        &'g self,
-        hash: u64,
-        key: &K,
-        guard: &'g QsbrGuard<'_, M>,
-    ) -> Option<&'g V> {
-        let raw = self.t0.load_raw(hash);
-        self.read_entry(raw, hash, key, guard)
-            .map(|(_, e)| &e.value)
-    }
-
-    /// Reads from `T0 -> T1 -> T2` using `pin`, promoting hot entries bottom-up (`T2 -> T1 -> T0`).
-    /// Note that promotions allocate fresh slab handles without holding a guard across reclamation.
-    pub fn get_global<const M: usize, const B: usize>(
-        &self,
-        hash: u64,
-        key: &K,
-        domain: &QsbrDomain<M>,
-        pin: &mut impl PinSource<M>,
-        batch: Option<&mut LocalBatch<B>>,
-    ) -> Option<(V, GlobalHitTier)> {
-        let (t0_thresh, t1_thresh, _, _) = self.blackjack.load_params();
-
-        enum PendingAction<V> {
-            Hit(V, GlobalHitTier),
-            PromoteT0(V),
-            PromoteT1(V),
-            Miss,
-        }
-
-        let action = {
-            let guard = pin.pin();
-            if let Some(val) = self.get_t0(hash, key, &guard) {
-                PendingAction::Hit(val.clone(), GlobalHitTier::T0)
-            } else {
-                let t1_slot = self.t1.slot(self.t1.index(hash));
-                let t1_raw = t1_slot.handle.load(Ordering::Acquire);
-                if let Some((_, entry)) = self.read_entry(t1_raw, hash, key, &guard) {
-                    let prev_hits = t1_slot.hits.fetch_add(1, Ordering::Relaxed);
-                    let val = entry.value.clone();
-                    if prev_hits.saturating_add(1) == t0_thresh {
-                        PendingAction::PromoteT0(val)
-                    } else {
-                        PendingAction::Hit(val, GlobalHitTier::T1)
-                    }
-                } else {
-                    let base = self.t2.set_base(hash);
-                    let tag = MainTier::<T2_CAP, MAIN_WAYS>::hash_tag(hash);
-                    let mut found = PendingAction::Miss;
-                    for _ in 0..4 {
-                        let mut saw_race = false;
-                        for slot in self.t2.set_slots(base) {
-                            let raw = slot.handle.load(Ordering::Acquire);
-                            if SlotHandle::from_u64(raw).is_none()
-                                || slot.tag.load(Ordering::Relaxed) != tag
-                            {
-                                continue;
-                            }
-                            if let Some((_, entry)) = self.read_entry(raw, hash, key, &guard) {
-                                let prev_hits = slot.hits.fetch_add(1, Ordering::Relaxed);
-                                let val = entry.value.clone();
-                                if prev_hits.saturating_add(1) == t1_thresh {
-                                    found = PendingAction::PromoteT1(val);
-                                } else {
-                                    found = PendingAction::Hit(val, GlobalHitTier::T2);
-                                }
-                                break;
-                            } else if slot.handle.load(Ordering::Acquire) != raw {
-                                saw_race = true;
-                            }
-                        }
-                        if !matches!(found, PendingAction::Miss) || !saw_race {
-                            break;
-                        }
-                    }
-                    found
-                }
-            }
-        };
-
-        match action {
-            PendingAction::Hit(v, tier) => Some((v, tier)),
-            PendingAction::PromoteT0(v) => {
-                if let Some(h) = self.alloc_with_reclaim(hash, key, &v, domain, batch) {
-                    if let Some(displaced) = self.t0.swap_handle(hash, h) {
-                        self.slab.retire(displaced, domain);
-                    }
-                    self.promotions.fetch_add(1, Ordering::Relaxed);
-                }
-                Some((v, GlobalHitTier::T1))
-            }
-            PendingAction::PromoteT1(v) => {
-                if let Some(h) = self.alloc_with_reclaim(hash, key, &v, domain, batch) {
-                    if let Some(displaced) = self.t1.install(hash, h) {
-                        self.slab.retire(displaced, domain);
-                    }
-                    self.promotions.fetch_add(1, Ordering::Relaxed);
-                }
-                Some((v, GlobalHitTier::T2))
-            }
-            PendingAction::Miss => None,
-        }
-    }
-
-    /// Pins a high-priority entry directly into `T0`, retiring any displaced slot handle.
-    pub fn put_t0<const M: usize, const B: usize>(
-        &self,
-        hash: u64,
-        key: K,
-        value: V,
-        domain: &QsbrDomain<M>,
-        pin: &mut impl PinSource<M>,
-        batch: Option<&mut LocalBatch<B>>,
-    ) -> bool {
-        let Some(handle) = self.alloc_with_reclaim(hash, &key, &value, domain, batch) else {
-            return false;
-        };
-        if let Some(displaced) = self.t0.swap_handle(hash, handle) {
-            self.slab.retire(displaced, domain);
-        }
-        self.invalidate_t1(hash, &key, domain, pin);
-        let _ = self.invalidate_t2(hash, &key, domain, pin);
-        self.inserts.fetch_add(1, Ordering::Relaxed);
-        true
-    }
-
-    /// Inserts or overwrites `(key, value)` in the 4-way `T2` tier and invalidates stale `T0`/`T1` entries.
     pub fn put<const M: usize, const B: usize>(
         &self,
         hash: u64,
@@ -511,114 +314,298 @@ where
         pin: &mut impl PinSource<M>,
         batch: Option<&mut LocalBatch<B>>,
     ) -> bool {
+        self.put_with_control(
+            hash,
+            key,
+            value,
+            EntryControl::standard(),
+            domain,
+            pin,
+            batch,
+        )
+    }
+
+    /// Inserts or updates `(key, value)` governed strictly by `control` (`EntryControl`).
+    ///
+    /// Returns `false` cleanly (without corrupting pinned slots) if all candidate victims are
+    /// pinned or exceed `control.priority` when `control.strict_priority` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_with_control<const M: usize, const B: usize>(
+        &self,
+        hash: u64,
+        key: K,
+        value: V,
+        control: EntryControl,
+        domain: &QsbrDomain<M>,
+        pin: &mut impl PinSource<M>,
+        batch: Option<&mut LocalBatch<B>>,
+    ) -> bool {
         let Some(new_handle) = self.alloc_with_reclaim(hash, &key, &value, domain, batch) else {
             return false;
         };
         let new_raw = new_handle.to_u64();
-        let base = self.t2.set_base(hash);
-        let tag = MainTier::<T2_CAP, MAIN_WAYS>::hash_tag(hash);
-        let ways = self.t2.set_slots(base);
+        let set = self.table.set(hash);
+        let tag = SetTable::<SETS, WAYS>::hash_tag(hash);
+        let base_meta = meta_from_control(tag, control);
+        let mut backoff = Backoff::new();
 
-        // First invalidate stale promoted copies in T0 / T1 so global reads stay coherent.
-        self.invalidate_t0(hash, &key, domain, pin);
-        self.invalidate_t1(hash, &key, domain, pin);
-
-        for attempt in 0..8 {
+        for _ in 0..32 {
+            let mut raws = [SlotHandle::EMPTY_RAW; WAYS];
+            let mut metas = [0u64; WAYS];
             let mut match_way = None;
-            let mut match_raw = SlotHandle::EMPTY_RAW;
             let mut empty_way = None;
-            let mut hit_snapshot = [0u16; MAIN_WAYS];
+            let mut saw_installing = false;
 
             {
                 let guard = pin.pin();
-                for (w, slot) in ways.iter().enumerate() {
-                    hit_snapshot[w] = slot.hits.load(Ordering::Relaxed);
+                for (w, slot) in set.slots.iter().enumerate() {
                     let raw = slot.handle.load(Ordering::Acquire);
+                    raws[w] = raw;
+                    if raw == INSTALLING_RAW {
+                        saw_installing = true;
+                        continue;
+                    }
                     if SlotHandle::from_u64(raw).is_none() {
                         if empty_way.is_none() {
                             empty_way = Some(w);
                         }
                         continue;
                     }
-                    if slot.tag.load(Ordering::Relaxed) == tag
-                        && self.read_entry(raw, hash, &key, &guard).is_some()
+                    let meta = slot.meta.load(Ordering::Acquire);
+                    metas[w] = meta;
+                    if meta_tag(meta) == tag && self.read_entry(raw, hash, &key, &guard).is_some()
                     {
                         match_way = Some(w);
-                        match_raw = raw;
                         break;
                     }
                 }
             }
 
             if let Some(w) = match_way {
-                let slot = &ways[w];
-                slot.tag.store(tag, Ordering::Relaxed);
+                let slot = &set.slots[w];
+                let old_raw = raws[w];
                 if slot
                     .handle
-                    .compare_exchange(match_raw, new_raw, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(old_raw, INSTALLING_RAW, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
                 {
-                    if let Some(old) = SlotHandle::from_u64(match_raw) {
+                    let prev_meta = slot.meta.load(Ordering::SeqCst);
+                    let prev_pins = meta_pin_count(prev_meta);
+                    let min_pin = if control.pinned { 1 } else { 0 };
+                    let keep_pin = if prev_pins > min_pin {
+                        prev_pins
+                    } else {
+                        min_pin
+                    };
+                    let updated_meta = meta_with_pin(base_meta, keep_pin);
+                    slot.meta.store(updated_meta, Ordering::Relaxed);
+                    slot.handle.store(new_raw, Ordering::Release);
+                    set.version.fetch_add(1, Ordering::Release);
+                    if let Some(old) = SlotHandle::from_u64(old_raw) {
                         self.slab.retire(old, domain);
                     }
                     self.inserts.fetch_add(1, Ordering::Relaxed);
                     return true;
                 }
+                backoff.snooze();
+                continue;
+            }
+
+            if saw_installing {
+                backoff.snooze();
                 continue;
             }
 
             if let Some(w) = empty_way {
-                let slot = &ways[w];
-                slot.tag.store(tag, Ordering::Relaxed);
-                slot.hits.store(1, Ordering::Relaxed);
+                let slot = &set.slots[w];
                 if slot
                     .handle
                     .compare_exchange(
                         SlotHandle::EMPTY_RAW,
-                        new_raw,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
+                        INSTALLING_RAW,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
                     )
                     .is_ok()
                 {
+                    slot.meta.store(base_meta, Ordering::Relaxed);
+                    slot.handle.store(new_raw, Ordering::Release);
+                    set.version.fetch_add(1, Ordering::Release);
                     self.inserts.fetch_add(1, Ordering::Relaxed);
                     return true;
                 }
+                backoff.snooze();
                 continue;
             }
 
-            self.evict_victim_in_set(ways, tag, new_raw, &hit_snapshot, domain);
-            let _ = attempt;
+            let hand = set.hand.load(Ordering::Relaxed) as usize;
+            let Some(dec) =
+                select_victim_in_set(&metas, hand, control.priority, control.strict_priority)
+            else {
+                self.slab.retire(new_handle, domain);
+                self.pin_rejects.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+
+            if dec.clear_visited_mask != 0 {
+                for (w, slot) in set.slots.iter().enumerate() {
+                    if (dec.clear_visited_mask & (1u16 << w)) != 0 {
+                        slot.meta.fetch_and(!VISITED_BIT, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            let victim_slot = &set.slots[dec.way];
+            let victim_raw = raws[dec.way];
+            if victim_slot
+                .handle
+                .compare_exchange(
+                    victim_raw,
+                    INSTALLING_RAW,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                backoff.snooze();
+                continue;
+            }
+
+            // Dekker-ordered check against concurrent `pin_key`: never evict a newly pinned slot.
+            let fresh_meta = victim_slot.meta.load(Ordering::SeqCst);
+            if meta_pin_count(fresh_meta) > 0 {
+                victim_slot.handle.store(victim_raw, Ordering::Release);
+                backoff.snooze();
+                continue;
+            }
+
+            set.hand.store(dec.next_hand as u8, Ordering::Relaxed);
+            victim_slot.meta.store(base_meta, Ordering::Relaxed);
+            victim_slot.handle.store(new_raw, Ordering::Release);
+            set.version.fetch_add(1, Ordering::Release);
+            if let Some(old) = SlotHandle::from_u64(victim_raw) {
+                self.slab.retire(old, domain);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inserts.fetch_add(1, Ordering::Relaxed);
             return true;
         }
 
-        // Fallback if contended across all retries: swap victim unconditionally.
-        self.evict_victim_in_set(ways, tag, new_raw, &[1u16; MAIN_WAYS], domain);
-        true
+        self.slab.retire(new_handle, domain);
+        false
     }
 
-    #[inline]
-    fn evict_victim_in_set<const M: usize>(
+    fn mutate_slot_meta<const M: usize, F>(
         &self,
-        ways: &[crate::core::tiers::MainSlot],
-        tag: u16,
-        new_raw: u64,
-        hits: &[u16; MAIN_WAYS],
-        domain: &QsbrDomain<M>,
-    ) {
-        let victim_way = self.eviction.select_victim(hits, &self.t2.clock_hand);
-        let slot = &ways[victim_way];
-        slot.tag.store(tag, Ordering::Relaxed);
-        slot.hits.store(1, Ordering::Relaxed);
-        let prev = slot.handle.swap(new_raw, Ordering::AcqRel);
-        if let Some(old) = SlotHandle::from_u64(prev) {
-            self.slab.retire(old, domain);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
+        hash: u64,
+        key: &K,
+        pin: &mut impl PinSource<M>,
+        mut f: F,
+    ) -> bool
+    where
+        F: FnMut(u64) -> Option<u64>,
+    {
+        let set = self.table.set(hash);
+        let tag = SetTable::<SETS, WAYS>::hash_tag(hash);
+        let mut backoff = Backoff::new();
+
+        for _ in 0..16 {
+            let guard = pin.pin();
+            let mut found = None;
+            let mut saw_installing = false;
+
+            for slot in &set.slots {
+                let raw = slot.handle.load(Ordering::Acquire);
+                if raw == INSTALLING_RAW {
+                    saw_installing = true;
+                    continue;
+                }
+                if SlotHandle::from_u64(raw).is_none() {
+                    continue;
+                }
+                let meta = slot.meta.load(Ordering::Acquire);
+                if meta_tag(meta) == tag && self.read_entry(raw, hash, key, &guard).is_some() {
+                    found = Some((slot, raw, meta));
+                    break;
+                }
+            }
+            drop(guard);
+
+            let Some((slot, raw, cur_meta)) = found else {
+                if saw_installing {
+                    backoff.snooze();
+                    continue;
+                }
+                return false;
+            };
+
+            let Some(next_meta) = f(cur_meta) else {
+                return false;
+            };
+            if slot
+                .meta
+                .compare_exchange(cur_meta, next_meta, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                if slot.handle.load(Ordering::SeqCst) == raw {
+                    return true;
+                }
+                backoff.snooze();
+                continue;
+            }
+            backoff.snooze();
         }
-        self.inserts.fetch_add(1, Ordering::Relaxed);
+        false
     }
 
-    /// Removes `key` from all global tiers (`T0`, `T1`, `T2`) and bumps `invalidate_epoch`.
+    /// Increments the explicit non-evictable pin reference count on `key` (saturating at `u16::MAX`).
+    pub fn pin_key<const M: usize>(
+        &self,
+        hash: u64,
+        key: &K,
+        pin: &mut impl PinSource<M>,
+    ) -> bool {
+        self.mutate_slot_meta(hash, key, pin, |m| {
+            let pins = meta_pin_count(m).saturating_add(1);
+            Some(meta_with_pin(m, pins))
+        })
+    }
+
+    /// Decrements the explicit pin reference count on `key` (returns `false` if absent or already `0`).
+    pub fn unpin_key<const M: usize>(
+        &self,
+        hash: u64,
+        key: &K,
+        pin: &mut impl PinSource<M>,
+    ) -> bool {
+        self.mutate_slot_meta(hash, key, pin, |m| {
+            let pins = meta_pin_count(m);
+            if pins == 0 {
+                None
+            } else {
+                Some(meta_with_pin(m, pins - 1))
+            }
+        })
+    }
+
+    /// Updates the explicit Belady MIN next-use lookahead distance for `key`.
+    pub fn set_lookahead<const M: usize>(
+        &self,
+        hash: u64,
+        key: &K,
+        next_use_dist: u32,
+        pin: &mut impl PinSource<M>,
+    ) -> bool {
+        self.mutate_slot_meta(hash, key, pin, |m| {
+            if meta_dist(m) == next_use_dist {
+                Some(m)
+            } else {
+                Some(meta_with_dist(m, next_use_dist))
+            }
+        })
+    }
+
+    /// Removes `key` from its associative set and bumps both `set.version` and `invalidate_epoch`.
     pub fn remove<const M: usize>(
         &self,
         hash: u64,
@@ -626,17 +613,60 @@ where
         domain: &QsbrDomain<M>,
         pin: &mut impl PinSource<M>,
     ) -> bool {
-        let r0 = self.invalidate_t0(hash, key, domain, pin);
-        let r1 = self.invalidate_t1(hash, key, domain, pin);
-        let r2 = self.invalidate_t2(hash, key, domain, pin);
-        let removed = r0 || r1 || r2;
-        if removed {
-            self.bump_invalidate_epoch();
+        let set = self.table.set(hash);
+        let tag = SetTable::<SETS, WAYS>::hash_tag(hash);
+        let mut backoff = Backoff::new();
+
+        for _ in 0..16 {
+            let guard = pin.pin();
+            let mut found = None;
+            let mut saw_installing = false;
+
+            for slot in &set.slots {
+                let raw = slot.handle.load(Ordering::Acquire);
+                if raw == INSTALLING_RAW {
+                    saw_installing = true;
+                    continue;
+                }
+                if SlotHandle::from_u64(raw).is_none() {
+                    continue;
+                }
+                let meta = slot.meta.load(Ordering::Acquire);
+                if meta_tag(meta) == tag && self.read_entry(raw, hash, key, &guard).is_some() {
+                    found = Some((slot, raw));
+                    break;
+                }
+            }
+            drop(guard);
+
+            let Some((slot, raw)) = found else {
+                if saw_installing {
+                    backoff.snooze();
+                    continue;
+                }
+                return false;
+            };
+
+            if slot
+                .handle
+                .compare_exchange(raw, INSTALLING_RAW, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.meta.store(0, Ordering::Relaxed);
+                slot.handle.store(SlotHandle::EMPTY_RAW, Ordering::Release);
+                set.version.fetch_add(1, Ordering::Release);
+                self.bump_invalidate_epoch();
+                if let Some(old) = SlotHandle::from_u64(raw) {
+                    self.slab.retire(old, domain);
+                }
+                return true;
+            }
+            backoff.snooze();
         }
-        removed
+        false
     }
 
-    /// Atomically transforms an existing entry via lock-free CAS on the owning `T2` slot.
+    /// Atomically transforms an existing entry via CAS on its owning single-copy slot.
     pub fn fetch_update<const M: usize, const B: usize, F>(
         &self,
         hash: u64,
@@ -649,53 +679,54 @@ where
     where
         F: FnMut(&V) -> V,
     {
-        let base = self.t2.set_base(hash);
-        let tag = MainTier::<T2_CAP, MAIN_WAYS>::hash_tag(hash);
-        let ways = self.t2.set_slots(base);
+        let set = self.table.set(hash);
+        let tag = SetTable::<SETS, WAYS>::hash_tag(hash);
         let mut backoff = Backoff::new();
 
         for attempt in 0..1024 {
-            let mut found_in_t2: Option<(usize, u64, V)> = None;
-            let mut saw_concurrent_swap = false;
+            let mut found: Option<(usize, u64, V)> = None;
+            let mut saw_installing = false;
             {
                 let guard = pin.pin();
-                for (w, slot) in ways.iter().enumerate() {
+                for (w, slot) in set.slots.iter().enumerate() {
                     let raw = slot.handle.load(Ordering::Acquire);
-                    if SlotHandle::from_u64(raw).is_none()
-                        || slot.tag.load(Ordering::Relaxed) != tag
-                    {
+                    if raw == INSTALLING_RAW {
+                        saw_installing = true;
+                        continue;
+                    }
+                    if SlotHandle::from_u64(raw).is_none() {
+                        continue;
+                    }
+                    let meta = slot.meta.load(Ordering::Relaxed);
+                    if meta_tag(meta) != tag {
                         continue;
                     }
                     if let Some((_, entry)) = self.read_entry(raw, hash, key, &guard) {
-                        found_in_t2 = Some((w, raw, f(&entry.value)));
+                        found = Some((w, raw, f(&entry.value)));
                         break;
                     } else if slot.handle.load(Ordering::Acquire) != raw {
-                        saw_concurrent_swap = true;
+                        saw_installing = true;
                         break;
                     }
                 }
             }
 
-            if let Some((w, old_raw, next_val)) = found_in_t2 {
+            if let Some((w, old_raw, next_val)) = found {
                 let new_handle =
                     self.alloc_with_reclaim(hash, key, &next_val, domain, batch.as_deref_mut())?;
-                let slot = &ways[w];
-                slot.tag.store(tag, Ordering::Relaxed);
+                let slot = &set.slots[w];
                 if slot
                     .handle
-                    .compare_exchange(
-                        old_raw,
-                        new_handle.to_u64(),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
+                    .compare_exchange(old_raw, INSTALLING_RAW, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
                 {
+                    let cur_meta = slot.meta.load(Ordering::SeqCst);
+                    slot.meta.store(cur_meta | VISITED_BIT, Ordering::Relaxed);
+                    slot.handle.store(new_handle.to_u64(), Ordering::Release);
+                    set.version.fetch_add(1, Ordering::Release);
                     if let Some(old) = SlotHandle::from_u64(old_raw) {
                         self.slab.retire(old, domain);
                     }
-                    self.invalidate_t0(hash, key, domain, pin);
-                    self.invalidate_t1(hash, key, domain, pin);
                     return Some(next_val);
                 }
                 self.slab.retire(new_handle, domain);
@@ -709,7 +740,7 @@ where
                 continue;
             }
 
-            if saw_concurrent_swap {
+            if saw_installing {
                 backoff.snooze();
                 #[cfg(feature = "std")]
                 if attempt >= 64 {
@@ -718,65 +749,42 @@ where
                 continue;
             }
 
-            // If key only existed in T0 or T1 (e.g. via `warmup`), migrate it cleanly to T2 via CAS.
-            let t0_raw = self.t0.load_raw(hash);
-            if SlotHandle::from_u64(t0_raw).is_some() {
-                let next_val = {
-                    let guard = pin.pin();
-                    self.read_entry(t0_raw, hash, key, &guard)
-                        .map(|(_, e)| f(&e.value))
-                };
-                if let Some(val) = next_val
-                    && let Some(old) = self.t0.compare_clear(hash, t0_raw)
-                {
-                    self.slab.retire(old, domain);
-                    let _ = self.put(hash, key.clone(), val.clone(), domain, pin, batch);
-                    return Some(val);
-                }
-            }
-
-            let t1_raw = self.t1.slot(self.t1.index(hash)).handle.load(Ordering::Acquire);
-            if SlotHandle::from_u64(t1_raw).is_some() {
-                let next_val = {
-                    let guard = pin.pin();
-                    self.read_entry(t1_raw, hash, key, &guard)
-                        .map(|(_, e)| f(&e.value))
-                };
-                if let Some(val) = next_val
-                    && let Some(old) = self.t1.compare_clear(hash, t1_raw)
-                {
-                    self.slab.retire(old, domain);
-                    let _ = self.put(hash, key.clone(), val.clone(), domain, pin, batch);
-                    return Some(val);
-                }
-            }
-
             return None;
         }
         None
     }
 
-    /// Clears all entries across `T0`, `T1`, and `T2`, retiring every live slab handle and invalidating TLS caches.
+    /// Clears all associative sets, retires live slab handles, and bumps invalidation epochs.
     pub fn clear<const M: usize>(&self, domain: &QsbrDomain<M>) {
-        for slot in self.t0.slot_slice() {
-            let prev = slot.swap(SlotHandle::EMPTY_RAW, Ordering::AcqRel);
-            if let Some(h) = SlotHandle::from_u64(prev) {
-                self.slab.retire(h, domain);
+        for set in self.table.sets_slice() {
+            for slot in &set.slots {
+                let mut backoff = Backoff::new();
+                loop {
+                    let cur = slot.handle.load(Ordering::Acquire);
+                    if cur == INSTALLING_RAW {
+                        backoff.snooze();
+                        continue;
+                    }
+                    if cur == SlotHandle::EMPTY_RAW {
+                        slot.meta.store(0, Ordering::Relaxed);
+                        break;
+                    }
+                    if slot
+                        .handle
+                        .compare_exchange(cur, INSTALLING_RAW, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        slot.meta.store(0, Ordering::Relaxed);
+                        slot.handle.store(SlotHandle::EMPTY_RAW, Ordering::Release);
+                        if let Some(h) = SlotHandle::from_u64(cur) {
+                            self.slab.retire(h, domain);
+                        }
+                        break;
+                    }
+                }
             }
-        }
-        for slot in self.t1.slot_slice() {
-            slot.hits.store(0, Ordering::Relaxed);
-            let prev = slot.handle.swap(SlotHandle::EMPTY_RAW, Ordering::AcqRel);
-            if let Some(h) = SlotHandle::from_u64(prev) {
-                self.slab.retire(h, domain);
-            }
-        }
-        for slot in self.t2.slot_slice() {
-            slot.hits.store(0, Ordering::Relaxed);
-            let prev = slot.handle.swap(SlotHandle::EMPTY_RAW, Ordering::AcqRel);
-            if let Some(h) = SlotHandle::from_u64(prev) {
-                self.slab.retire(h, domain);
-            }
+            set.hand.store(0, Ordering::Relaxed);
+            set.version.fetch_add(1, Ordering::Release);
         }
         self.bump_invalidate_epoch();
     }
@@ -799,17 +807,15 @@ where
         self.reclaim_step(domain, limit)
     }
 
-    /// Returns global write/eviction/reclaim counters; read-tier counters are populated by `DualCacheFF`.
+    /// Global engine statistics snapshot (`tls_hits`, `global_hits`, `misses` filled by wrapper).
     pub fn core_stats(&self) -> CacheStatsSnapshot {
         CacheStatsSnapshot {
             tls_hits: 0,
-            t0_hits: 0,
-            t1_hits: 0,
-            t2_hits: 0,
+            global_hits: 0,
             misses: 0,
             inserts: self.inserts.load(Ordering::Relaxed),
-            promotions: self.promotions.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
+            pin_rejects: self.pin_rejects.load(Ordering::Relaxed),
             reclaimed: self.reclaimed.load(Ordering::Relaxed),
         }
     }

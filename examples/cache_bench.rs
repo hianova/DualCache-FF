@@ -1,16 +1,14 @@
 #![forbid(unsafe_code)]
 
-use dualcache_ff::{DefaultExponentialPolicy, DualCacheFF};
+use dualcache_ff::DualCacheFF;
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-type BenchCache =
-    DualCacheFF<u64, u64, DefaultExponentialPolicy, 16_384, 32_768, 131_072, 512, 262_144, 64>;
-type ChurnCache =
-    DualCacheFF<u64, u64, DefaultExponentialPolicy, 4_096, 8_192, 65_536, 256, 131_072, 64>;
+type BenchCache = DualCacheFF<u64, u64, 32_768, 4, 512, 262_144, 64>;
+type ChurnCache = DualCacheFF<u64, u64, 16_384, 4, 256, 131_072, 64>;
 
 #[inline(always)]
 fn xorshift64(state: &mut u64) -> u64 {
@@ -125,7 +123,7 @@ fn bench_dualcache_zipf(threads: usize, ops_per_thread: usize, with_daemon: bool
     let stats = cache.stats();
     let mode = if with_daemon { "event-daemon" } else { "inline      " };
     println!(
-        "DualCacheFF ({threads}T, {mode}): {mops:7.2} Mops/s | hit={:5.2}% | P50={p50:4}ns P99={p99:5}ns P99.9={p999:6}ns | wakeups={}",
+        "DualCacheFF v4 ({threads}T, {mode}): {mops:7.2} Mops/s | hit={:5.2}% | P50={p50:4}ns P99={p99:5}ns P99.9={p999:6}ns | wakeups={}",
         stats.hit_rate() * 100.0,
         cache.daemon_wakeups()
     );
@@ -242,7 +240,7 @@ fn bench_idle_wakeups() {
 }
 
 fn main() {
-    println!("=== DualCache-FF v3 Daemon & Hardware Affinity Benchmark ===\n");
+    println!("=== DualCache-FF v4 Zero-Heuristic Single-Copy Benchmark ===\n");
     let ops = 2_000_000usize;
     for threads in [1usize, 4, 8] {
         let base = bench_rwlock_zipf(threads, ops);

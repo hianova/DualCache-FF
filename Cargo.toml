@@ -1,8 +1,8 @@
 [package]
 name = "dualcache-ff"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2024"
-description = "Hardware-affinity multi-tier concurrent cache built strictly with #![forbid(unsafe_code)] atop no_std_tool"
+description = "Zero-heuristic single-copy concurrent cache with #![forbid(unsafe_code)], read-silent 1-bit CLOCK/SIEVE, explicit Belady lookahead/pinning, and Lean 4 proofs"
 license = "MIT OR Apache-2.0"
 keywords = ["cache", "concurrent", "lock-free", "qsbr", "no_std"]
 categories = ["caching", "concurrency", "no-std"]

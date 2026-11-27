@@ -6,36 +6,35 @@ use alloc::sync::Arc;
 use core::cell::RefCell;
 use core::hash::Hash;
 #[cfg(feature = "alloc")]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "alloc")]
 use no_std_tool::{CachePadded, LocalBatch, OwnedQsbrParticipant, QsbrDomain};
-#[cfg(feature = "alloc")]
-use core::sync::atomic::AtomicU64;
 
 #[cfg(feature = "alloc")]
 use crate::core::engine::CacheStatsSnapshot;
 #[cfg(feature = "alloc")]
 use crate::core::tiers::boxed_array_with;
 
-/// Periodic refresh mask forcing stale thread-local copies to refresh from global tiers under write skew.
-const TLS_REFRESH_MASK: u64 = 255;
-
 #[derive(Clone)]
 pub(crate) struct TlsEntry<K, V> {
     pub hash: u64,
+    pub epoch: u64,
+    pub set_version: u64,
     pub key: K,
     pub value: V,
-    pub hits: u16,
 }
 
-/// Direct-mapped thread-local L1 cache with zero atomic operations.
+/// Direct-mapped thread-local L1 cache with zero atomic operations and O(1) epoch invalidation.
+///
+/// Replaces periodic heuristic expiry masks with exact `(epoch, set_version)` coherency
+/// validation for deterministic single-copy correctness.
 pub struct TlsCache<K, V, const TLS_CAP: usize> {
     #[cfg(feature = "alloc")]
     slots: Box<[Option<TlsEntry<K, V>>; TLS_CAP]>,
     #[cfg(not(feature = "alloc"))]
     slots: [Option<TlsEntry<K, V>>; TLS_CAP],
-    seen_invalidate_epoch: u64,
+    current_epoch: u64,
 }
 
 impl<K, V, const TLS_CAP: usize> Default for TlsCache<K, V, TLS_CAP>
@@ -62,7 +61,7 @@ where
         );
         Self {
             slots: [const { None }; TLS_CAP],
-            seen_invalidate_epoch: 0,
+            current_epoch: 0,
         }
     }
 
@@ -75,7 +74,7 @@ where
         );
         Self {
             slots: boxed_array_with(|| None),
-            seen_invalidate_epoch: 0,
+            current_epoch: 0,
         }
     }
 
@@ -84,45 +83,53 @@ where
         (hash as usize) & (TLS_CAP - 1)
     }
 
-    /// Synchronizes against `invalidate_epoch` (triggered on `remove`/`clear`) without clearing on every read.
+    /// Synchronizes the active invalidation epoch in O(1) with zero full-table clearing.
     #[inline(always)]
     pub fn sync_epoch(&mut self, current_epoch: u64) {
-        if self.seen_invalidate_epoch != current_epoch {
-            if self.seen_invalidate_epoch != 0 {
-                for slot in self.slots.iter_mut() {
-                    *slot = None;
-                }
-            }
-            self.seen_invalidate_epoch = current_epoch;
-        }
+        self.current_epoch = current_epoch;
     }
 
-    /// Looks up `(hash, key)` locally without atomics. Periodically forces refresh every `TLS_REFRESH_MASK + 1` ops.
+    /// Exact L1 lookup requiring matching `(current_epoch, current_set_version, hash, key)`.
+    ///
+    /// Any cross-thread `insert`, `fetch_update`, eviction, `remove`, or `clear` touching this
+    /// associative set immediately invalidates the stale TLS slot cleanly.
     #[inline(always)]
-    pub fn get(&mut self, hash: u64, key: &K, op_count: u64) -> Option<V> {
-        let slot = &mut self.slots[Self::index(hash)];
-        if (op_count & TLS_REFRESH_MASK) == 0 {
-            *slot = None;
-            return None;
-        }
-        if let Some(entry) = slot.as_mut()
+    pub fn get_verified(&self, hash: u64, key: &K, current_set_version: u64) -> Option<V> {
+        let slot = &self.slots[Self::index(hash)];
+        if let Some(entry) = slot.as_ref()
+            && entry.epoch == self.current_epoch
+            && entry.set_version == current_set_version
             && entry.hash == hash
             && entry.key == *key
         {
-            entry.hits = entry.hits.saturating_add(1);
             return Some(entry.value.clone());
         }
         None
     }
 
-    /// Writes `(hash, key, value)` into the direct-mapped L1 slot.
+    /// Zero-set-touch snapshot L1 lookup validated against `remove`/`clear` `current_epoch`.
     #[inline(always)]
-    pub fn put(&mut self, hash: u64, key: K, value: V) {
+    pub fn get_snapshot(&self, hash: u64, key: &K) -> Option<V> {
+        let slot = &self.slots[Self::index(hash)];
+        if let Some(entry) = slot.as_ref()
+            && entry.epoch == self.current_epoch
+            && entry.hash == hash
+            && entry.key == *key
+        {
+            return Some(entry.value.clone());
+        }
+        None
+    }
+
+    /// Writes `(hash, set_version, key, value)` into the direct-mapped L1 slot.
+    #[inline(always)]
+    pub fn put(&mut self, hash: u64, set_version: u64, key: K, value: V) {
         self.slots[Self::index(hash)] = Some(TlsEntry {
             hash,
+            epoch: self.current_epoch,
+            set_version,
             key,
             value,
-            hits: 1,
         });
     }
 
@@ -151,9 +158,7 @@ where
 #[cfg(feature = "alloc")]
 pub(crate) struct StatsShard {
     pub tls_hits: AtomicU64,
-    pub t0_hits: AtomicU64,
-    pub t1_hits: AtomicU64,
-    pub t2_hits: AtomicU64,
+    pub global_hits: AtomicU64,
     pub misses: AtomicU64,
 }
 
@@ -162,9 +167,7 @@ impl StatsShard {
     pub const fn new() -> Self {
         Self {
             tls_hits: AtomicU64::new(0),
-            t0_hits: AtomicU64::new(0),
-            t1_hits: AtomicU64::new(0),
-            t2_hits: AtomicU64::new(0),
+            global_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
@@ -208,9 +211,7 @@ impl<const MAX_THREADS: usize> SharedStats<MAX_THREADS> {
     pub fn aggregate_reads(&self, out: &mut CacheStatsSnapshot) {
         for shard in &self.shards {
             out.tls_hits += shard.tls_hits.load(Ordering::Relaxed);
-            out.t0_hits += shard.t0_hits.load(Ordering::Relaxed);
-            out.t1_hits += shard.t1_hits.load(Ordering::Relaxed);
-            out.t2_hits += shard.t2_hits.load(Ordering::Relaxed);
+            out.global_hits += shard.global_hits.load(Ordering::Relaxed);
             out.misses += shard.misses.load(Ordering::Relaxed);
         }
     }
@@ -231,10 +232,7 @@ pub(crate) struct TlsInner<K, V, const TLS_CAP: usize, const MAX_THREADS: usize>
     pub op_count: u64,
 }
 
-/// Safe RAII per-thread handle owning a QSBR registration, `LocalBatch<64>`, and L1 [`TlsCache`].
-///
-/// `!Sync` by construction (`RefCell`); dropping automatically returns unused slab indices and
-/// marks the thread's QSBR slot offline so reclamation can never stall.
+/// Safe RAII per-thread handle owning a QSBR registration, `LocalBatch<16>`, and L1 [`TlsCache`].
 #[cfg(feature = "alloc")]
 pub struct TlsHandle<K, V, const TLS_CAP: usize, const MAX_THREADS: usize>
 where

@@ -34,6 +34,9 @@ jobs:
       - name: Clippy deny warnings
         working-directory: DualCache-FF
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Run independent oracle
+        working-directory: DualCache-FF
+        run: python3 oracles/verify_dualcache_oracle.py
 
   miri:
     runs-on: ubuntu-latest

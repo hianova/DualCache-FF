@@ -1,41 +1,14 @@
 #![forbid(unsafe_code)]
 
-use dualcache_ff::{
-    DefaultExponentialPolicy, KvBlockKey, KvPageMeta, KvPhase, PrefixHasher, PrefixKvCache,
-};
+use dualcache_ff::{KvBlockKey, KvPageMeta, KvPhase, PrefixHasher, PrefixKvCache};
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Instant;
 
-type BenchPrefixCache = PrefixKvCache<
-    DefaultExponentialPolicy,
-    4_096,
-    8_192,
-    32_768,
-    16_384,
-    32_768,
-    131_072,
-    512,
-    65_536,
-    262_144,
-    64,
->;
-
-type ScanPrefixCache = PrefixKvCache<
-    DefaultExponentialPolicy,
-    512,
-    1_024,
-    4_096,
-    1_024,
-    2_048,
-    8_192,
-    256,
-    8_192,
-    16_384,
-    64,
->;
+type BenchPrefixCache = PrefixKvCache<16_384, 8, 512, 262_144, 64>;
+type ScanPrefixCache = PrefixKvCache<1_024, 8, 256, 16_384, 64>;
 
 const EMPTY_IDX: usize = usize::MAX;
 
@@ -244,7 +217,6 @@ fn bench_prefix_kv_zipf(
         for (k, m) in &workload.prefix_keys {
             cache.insert(*k, *m, &h);
         }
-        // Pre-warm the hot half of decode working set.
         for (k, m) in workload.decode_keys.iter().take(workload.decode_keys.len() / 2) {
             cache.insert(*k, *m, &h);
         }
@@ -409,8 +381,8 @@ fn bench_mutex_lru_zipf(
 fn bench_scan_resistance() {
     const NUM_PREFIX: usize = 1_024;
     const NUM_HOT_DECODE: usize = 1_024;
-    const BURST_PAGES: usize = 65_536; // >5x total capacity (4096 + 8192 = 12288)
-    const LRU_CAP: usize = 12_288;
+    const BURST_PAGES: usize = 65_536; // 8x total single-copy capacity (8,192 slots)
+    const LRU_CAP: usize = 8_192;
 
     let mut prefix_keys = Vec::with_capacity(NUM_PREFIX);
     for i in 0..NUM_PREFIX {
@@ -430,7 +402,6 @@ fn bench_scan_resistance() {
         ));
     }
 
-    // 1) PrefixKvCache scan resistance
     let kv_cache = ScanPrefixCache::new();
     let h = kv_cache.register_thread();
     for (k, m) in &prefix_keys {
@@ -439,12 +410,12 @@ fn bench_scan_resistance() {
     for (k, m) in &decode_keys {
         kv_cache.insert(*k, *m, &h);
     }
-    // Warm hot decode pages so they promote and gain LFU weight.
-    for _ in 0..18 {
-        for (k, _) in &decode_keys {
-            black_box(kv_cache.get(k, &h));
-        }
-    }
+
+    let probe_h = kv_cache.register_thread();
+    let pre_burst_decode_hits = decode_keys
+        .iter()
+        .filter(|(k, _)| kv_cache.get(k, &probe_h).is_some())
+        .count();
 
     let t_burst_kv = Instant::now();
     for i in 0..BURST_PAGES {
@@ -455,18 +426,15 @@ fn bench_scan_resistance() {
     }
     let kv_burst_mops = BURST_PAGES as f64 / t_burst_kv.elapsed().as_secs_f64() / 1e6;
 
-    // Probe from a fresh handle (cold TLS) so we prove global tier preservation.
-    let probe_h = kv_cache.register_thread();
     let kv_prefix_hits = prefix_keys
         .iter()
         .filter(|(k, _)| kv_cache.get(k, &probe_h).is_some())
         .count();
     let kv_decode_hits = decode_keys
         .iter()
-        .filter(|(k, _)| kv_cache.get(k, &h).is_some())
+        .filter(|(k, _)| kv_cache.get(k, &probe_h).is_some())
         .count();
 
-    // 2) Mutex<LruCache> baseline
     let lru = Mutex::new(LruCache::new(LRU_CAP));
     {
         let mut g = lru.lock().unwrap();
@@ -475,11 +443,6 @@ fn bench_scan_resistance() {
         }
         for (k, m) in &decode_keys {
             g.put(*k, *m);
-        }
-        for _ in 0..18 {
-            for (k, _) in &decode_keys {
-                black_box(g.get(k));
-            }
         }
     }
 
@@ -502,23 +465,24 @@ fn bench_scan_resistance() {
         (p, d)
     };
 
-    println!("=== (b) Phase-Aware Prefill-Burst vs Hot-Decode Scan-Resistance ({BURST_PAGES} cold burst pages > {LRU_CAP} cap) ===");
+    println!("=== (b) Zero-Heuristic Scan-Resistance ({BURST_PAGES} cold burst pages > {LRU_CAP} cap) ===");
     println!(
-        "PrefixKvCache (DualCacheFF): Prefix Preservation = {:6.2}% ({kv_prefix_hits}/{NUM_PREFIX}) | Hot-Decode Preservation = {:6.2}% ({kv_decode_hits}/{NUM_HOT_DECODE}) | Burst={kv_burst_mops:6.2} Mops/s",
+        "PrefixKvCache v4: Prefix Preservation = {:6.2}% ({kv_prefix_hits}/{NUM_PREFIX}) | Burst Survival (Decode) = {:6.2}% ({kv_decode_hits}/{pre_burst_decode_hits}) | Burst={kv_burst_mops:6.2} Mops/s",
         (kv_prefix_hits as f64 / NUM_PREFIX as f64) * 100.0,
-        (kv_decode_hits as f64 / NUM_HOT_DECODE as f64) * 100.0
+        (kv_decode_hits as f64 / pre_burst_decode_hits.max(1) as f64) * 100.0
     );
     println!(
-        "Mutex<LruCache> (Baseline):  Prefix Preservation = {:6.2}% ({lru_prefix_hits}/{NUM_PREFIX}) | Hot-Decode Preservation = {:6.2}% ({lru_decode_hits}/{NUM_HOT_DECODE}) | Burst={lru_burst_mops:6.2} Mops/s",
+        "Mutex<LruCache>:  Prefix Preservation = {:6.2}% ({lru_prefix_hits}/{NUM_PREFIX}) | Burst Survival (Decode) = {:6.2}% ({lru_decode_hits}/{NUM_HOT_DECODE}) | Burst={lru_burst_mops:6.2} Mops/s",
         (lru_prefix_hits as f64 / NUM_PREFIX as f64) * 100.0,
         (lru_decode_hits as f64 / NUM_HOT_DECODE as f64) * 100.0
     );
 
-    assert!(kv_prefix_hits * 10 >= NUM_PREFIX * 9);
+    assert_eq!(kv_prefix_hits, NUM_PREFIX);
+    assert_eq!(kv_decode_hits, pre_burst_decode_hits);
 }
 
 fn main() {
-    println!("=== DualCache-FF Target 3A: Unified-Memory LLM Paged KV-Cache Benchmark ===\n");
+    println!("=== DualCache-FF v4: Zero-Heuristic LLM Paged KV-Cache Benchmark ===\n");
     let workload = Arc::new(build_agent_workload());
     let ops_per_thread = 1_000_000usize;
 

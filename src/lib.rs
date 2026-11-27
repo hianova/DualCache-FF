@@ -1,10 +1,17 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! `dualcache-ff` — Hardware-affinity multi-tier concurrent cache (`TLS -> T0 -> T1 -> T2`).
+//! `dualcache-ff` v4 — Zero-heuristic deterministic single-copy concurrent cache.
 //!
-//! Built strictly with `#![forbid(unsafe_code)]`, delegating all QSBR epoch reclamation,
-//! cache-line padding (`128B` on Apple Silicon / `64B` on x86_64), and ABA-tagged slab
-//! storage exclusively to `no_std_tool`.
+//! Built strictly with `#![forbid(unsafe_code)]`, delegating QSBR epoch reclamation,
+//! `128B`/`64B` cache-line alignment, and ABA-tagged slab storage to `no_std_tool`.
+//!
+//! Eliminates all ad-hoc heuristics (multi-tier copy promotion, arbitrary thresholds,
+//! decaying LFU counters, periodic TLS expiry masks, saturating filters) in favor of:
+//! - **Single-Copy Set-Associative Table** (`SetTable<SETS, WAYS>`)
+//! - **Read-Silent 1-bit Per-Set CLOCK/SIEVE** for unknown workloads (`0` steady-state write traffic)
+//! - **Explicit Structural Control (`EntryControl`)**: hard non-evictable pin refcounts,
+//!   priority-monotone admission guards, and exact Belady MIN lookahead (`next_use_dist`)
+//! - **Per-Set Version-Validated L1 TLS** for zero-stale exact reads
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -18,16 +25,13 @@ pub mod tls;
 #[cfg(feature = "daemon")]
 pub mod daemon;
 
-pub use crate::core::blackjack::PackedBlackjack;
 pub use crate::core::config::{
-    CachePolicy, DEFAULT_MAX_THREADS, DEFAULT_T0_CAP, DEFAULT_T1_CAP, DEFAULT_T2_CAP,
-    DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DefaultExponentialPolicy,
+    DEFAULT_MAX_THREADS, DEFAULT_SETS, DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DEFAULT_WAYS,
+    EntryControl, MAX_LOOKAHEAD_DIST, MAX_PRIORITY,
 };
-pub use crate::core::engine::{CacheEntry, CacheStatsSnapshot, DualCacheCore, GlobalHitTier, PinSource};
-pub use crate::core::policy::{DefaultEvictionPolicy, EvictionPolicy, RingClockLfuPolicy};
-pub use crate::kv_prefix::{
-    KvBlockKey, KvCacheStats, KvPageHandle, KvPageMeta, KvPhase, PrefixHasher,
-};
+pub use crate::core::engine::{CacheEntry, CacheStatsSnapshot, DualCacheCore, PinSource};
+pub use crate::core::policy::{VictimDecision, select_victim_in_set};
+pub use crate::kv_prefix::{KvBlockKey, KvCacheStats, KvPageHandle, KvPageMeta, KvPhase, PrefixHasher};
 pub use crate::tls::TlsCache;
 
 #[cfg(feature = "alloc")]
@@ -46,8 +50,11 @@ mod ff_alloc {
 
     use no_std_tool::{LocalBatch, QsbrDomain};
 
-    use crate::core::config::CachePolicy;
-    use crate::core::engine::{CacheStatsSnapshot, DualCacheCore, GlobalHitTier};
+    use crate::core::config::{
+        DEFAULT_MAX_THREADS, DEFAULT_SETS, DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DEFAULT_WAYS,
+        EntryControl,
+    };
+    use crate::core::engine::{CacheStatsSnapshot, DualCacheCore};
     use crate::tls::{HandleHooks, SharedStats, TlsHandle};
 
     #[cfg(feature = "daemon")]
@@ -56,28 +63,23 @@ mod ff_alloc {
     struct CacheAnchor<
         K,
         V,
-        P: CachePolicy,
-        const T0_CAP: usize,
-        const T1_CAP: usize,
-        const T2_CAP: usize,
+        const SETS: usize,
+        const WAYS: usize,
         const TOTAL_CAP: usize,
         const MAX_THREADS: usize,
     > {
-        core: DualCacheCore<K, V, P, T0_CAP, T1_CAP, T2_CAP, TOTAL_CAP>,
+        core: DualCacheCore<K, V, SETS, WAYS, TOTAL_CAP>,
         domain: Arc<QsbrDomain<MAX_THREADS>>,
     }
 
     impl<
         K,
         V,
-        P: CachePolicy + Send + Sync + 'static,
-        const T0_CAP: usize,
-        const T1_CAP: usize,
-        const T2_CAP: usize,
+        const SETS: usize,
+        const WAYS: usize,
         const TOTAL_CAP: usize,
         const MAX_THREADS: usize,
-    > HandleHooks<MAX_THREADS>
-        for CacheAnchor<K, V, P, T0_CAP, T1_CAP, T2_CAP, TOTAL_CAP, MAX_THREADS>
+    > HandleHooks<MAX_THREADS> for CacheAnchor<K, V, SETS, WAYS, TOTAL_CAP, MAX_THREADS>
     where
         K: Clone + Eq + Hash + Send + Sync + 'static,
         V: Clone + Send + Sync + 'static,
@@ -91,20 +93,19 @@ mod ff_alloc {
         }
     }
 
-    /// Ergonomic multi-tier concurrent cache (`TLS -> T0 -> T1 -> T2`) with bounded-staleness
-    /// L1 TLS fast path, wait-free atomic global tiers, and optional background QSBR daemon.
+    /// Ergonomic zero-heuristic single-copy concurrent cache with version-validated L1 TLS,
+    /// wait-free read-silent global sets, explicit pin/priority/Belady controls, and optional
+    /// background QSBR daemon.
     pub struct DualCacheFF<
         K,
         V,
-        P: CachePolicy + Send + Sync + 'static = crate::core::config::DefaultExponentialPolicy,
-        const T0_CAP: usize = { crate::core::config::DEFAULT_T0_CAP },
-        const T1_CAP: usize = { crate::core::config::DEFAULT_T1_CAP },
-        const T2_CAP: usize = { crate::core::config::DEFAULT_T2_CAP },
-        const TLS_CAP: usize = { crate::core::config::DEFAULT_TLS_CAP },
-        const TOTAL_CAP: usize = { crate::core::config::DEFAULT_TOTAL_CAP },
-        const MAX_THREADS: usize = { crate::core::config::DEFAULT_MAX_THREADS },
+        const SETS: usize = DEFAULT_SETS,
+        const WAYS: usize = DEFAULT_WAYS,
+        const TLS_CAP: usize = DEFAULT_TLS_CAP,
+        const TOTAL_CAP: usize = DEFAULT_TOTAL_CAP,
+        const MAX_THREADS: usize = DEFAULT_MAX_THREADS,
     > {
-        anchor: Arc<CacheAnchor<K, V, P, T0_CAP, T1_CAP, T2_CAP, TOTAL_CAP, MAX_THREADS>>,
+        anchor: Arc<CacheAnchor<K, V, SETS, WAYS, TOTAL_CAP, MAX_THREADS>>,
         stats: Arc<SharedStats<MAX_THREADS>>,
         reclaim_lock: AtomicBool,
         #[cfg(feature = "daemon")]
@@ -118,14 +119,12 @@ mod ff_alloc {
     impl<
         K,
         V,
-        P: CachePolicy + Send + Sync + 'static,
-        const T0_CAP: usize,
-        const T1_CAP: usize,
-        const T2_CAP: usize,
+        const SETS: usize,
+        const WAYS: usize,
         const TLS_CAP: usize,
         const TOTAL_CAP: usize,
         const MAX_THREADS: usize,
-    > Default for DualCacheFF<K, V, P, T0_CAP, T1_CAP, T2_CAP, TLS_CAP, TOTAL_CAP, MAX_THREADS>
+    > Default for DualCacheFF<K, V, SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>
     where
         K: Clone + Eq + Hash + Send + Sync + 'static,
         V: Clone + Send + Sync + 'static,
@@ -138,28 +137,21 @@ mod ff_alloc {
     impl<
         K,
         V,
-        P: CachePolicy + Send + Sync + 'static,
-        const T0_CAP: usize,
-        const T1_CAP: usize,
-        const T2_CAP: usize,
+        const SETS: usize,
+        const WAYS: usize,
         const TLS_CAP: usize,
         const TOTAL_CAP: usize,
         const MAX_THREADS: usize,
-    > DualCacheFF<K, V, P, T0_CAP, T1_CAP, T2_CAP, TLS_CAP, TOTAL_CAP, MAX_THREADS>
+    > DualCacheFF<K, V, SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>
     where
         K: Clone + Eq + Hash + Send + Sync + 'static,
         V: Clone + Send + Sync + 'static,
     {
-        /// Creates a new `DualCacheFF` with inline periodic reclamation on write paths.
+        /// Creates a new `DualCacheFF` with inline periodic QSBR reclamation on write paths.
         pub fn new() -> Self {
-            Self::with_eviction(P::Evict::default())
-        }
-
-        /// Creates a new `DualCacheFF` with a custom eviction policy instance.
-        pub fn with_eviction(eviction: P::Evict) -> Self {
             Self {
                 anchor: Arc::new(CacheAnchor {
-                    core: DualCacheCore::new(eviction),
+                    core: DualCacheCore::new(),
                     domain: Arc::new(QsbrDomain::new()),
                 }),
                 stats: Arc::new(SharedStats::new()),
@@ -173,7 +165,7 @@ mod ff_alloc {
             }
         }
 
-        /// Creates a new `DualCacheFF` with the background QSBR reclamation daemon enabled.
+        /// Creates a new `DualCacheFF` with the event-driven QSBR reclamation daemon enabled.
         #[cfg(feature = "daemon")]
         pub fn new_with_daemon() -> Self {
             let cache = Self::new();
@@ -225,8 +217,6 @@ mod ff_alloc {
         }
 
         /// Registers the calling thread with the cache's QSBR domain and returns its [`TlsHandle`].
-        ///
-        /// Panics if more than `MAX_THREADS` handles are simultaneously alive.
         pub fn register_thread(&self) -> TlsHandle<K, V, TLS_CAP, MAX_THREADS> {
             self.try_register_thread()
                 .expect("DualCacheFF MAX_THREADS worker slots exhausted")
@@ -242,36 +232,33 @@ mod ff_alloc {
             ))
         }
 
-        /// Fast-path lookup (`TLS -> T0 -> T1 -> T2`) with L1 thread-local caching.
+        /// Exact per-set version-validated lookup (`TLS -> Global`).
+        ///
+        /// Guarantees zero stale reads across concurrent writes, removals, and clears without any
+        /// periodic expiry heuristics.
         #[inline]
         pub fn get(&self, key: &K, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) -> Option<V> {
             let hash = self.anchor.core.hash_key(key);
             let inv_epoch = self.anchor.core.invalidate_epoch();
+            let set_ver = self.anchor.core.set_version(hash);
             let shard = self.stats.shard(handle.shard_idx);
             let mut state = handle.inner.borrow_mut();
-            let op_count = state.op_count.wrapping_add(1);
-            state.op_count = op_count;
+            state.op_count = state.op_count.wrapping_add(1);
             state.cache.sync_epoch(inv_epoch);
 
-            if let Some(val) = state.cache.get(hash, key, op_count) {
+            if let Some(val) = state.cache.get_verified(hash, key, set_ver) {
                 shard.tls_hits.fetch_add(1, Ordering::Relaxed);
                 return Some(val);
             }
 
             let state_ref = &mut *state;
-            if let Some((val, tier)) = self.anchor.core.get_global(
-                hash,
-                key,
-                &self.anchor.domain,
-                &mut state_ref.participant,
-                Some(&mut state_ref.batch),
-            ) {
-                match tier {
-                    GlobalHitTier::T0 => shard.t0_hits.fetch_add(1, Ordering::Relaxed),
-                    GlobalHitTier::T1 => shard.t1_hits.fetch_add(1, Ordering::Relaxed),
-                    GlobalHitTier::T2 => shard.t2_hits.fetch_add(1, Ordering::Relaxed),
-                };
-                state_ref.cache.put(hash, key.clone(), val.clone());
+            if let Some((val, ver)) = self
+                .anchor
+                .core
+                .get_global(hash, key, &mut state_ref.participant)
+            {
+                shard.global_hits.fetch_add(1, Ordering::Relaxed);
+                state_ref.cache.put(hash, ver, key.clone(), val.clone());
                 Some(val)
             } else {
                 shard.misses.fetch_add(1, Ordering::Relaxed);
@@ -279,7 +266,42 @@ mod ff_alloc {
             }
         }
 
-        /// Linearizable lookup bypassing the thread-local L1 cache (`T0 -> T1 -> T2` directly).
+        /// Explicit zero-set-touch snapshot lookup for immutable content-addressed keys,
+        /// invalidated on `remove`/`clear` via `invalidate_epoch`.
+        #[inline]
+        pub fn get_snapshot(
+            &self,
+            key: &K,
+            handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>,
+        ) -> Option<V> {
+            let hash = self.anchor.core.hash_key(key);
+            let inv_epoch = self.anchor.core.invalidate_epoch();
+            let shard = self.stats.shard(handle.shard_idx);
+            let mut state = handle.inner.borrow_mut();
+            state.op_count = state.op_count.wrapping_add(1);
+            state.cache.sync_epoch(inv_epoch);
+
+            if let Some(val) = state.cache.get_snapshot(hash, key) {
+                shard.tls_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(val);
+            }
+
+            let state_ref = &mut *state;
+            if let Some((val, ver)) = self
+                .anchor
+                .core
+                .get_global(hash, key, &mut state_ref.participant)
+            {
+                shard.global_hits.fetch_add(1, Ordering::Relaxed);
+                state_ref.cache.put(hash, ver, key.clone(), val.clone());
+                Some(val)
+            } else {
+                shard.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+
+        /// Linearizable lookup bypassing thread-local L1 cache directly to global associative sets.
         #[inline]
         pub fn get_consistent(
             &self,
@@ -291,19 +313,12 @@ mod ff_alloc {
             let mut state = handle.inner.borrow_mut();
             state.op_count = state.op_count.wrapping_add(1);
             let state_ref = &mut *state;
-            if let Some((val, tier)) = self.anchor.core.get_global(
-                hash,
-                key,
-                &self.anchor.domain,
-                &mut state_ref.participant,
-                Some(&mut state_ref.batch),
-            ) {
-                match tier {
-                    GlobalHitTier::T0 => shard.t0_hits.fetch_add(1, Ordering::Relaxed),
-                    GlobalHitTier::T1 => shard.t1_hits.fetch_add(1, Ordering::Relaxed),
-                    GlobalHitTier::T2 => shard.t2_hits.fetch_add(1, Ordering::Relaxed),
-                };
-                state_ref.cache.put(hash, key.clone(), val.clone());
+            if let Some((val, _)) = self
+                .anchor
+                .core
+                .get_global(hash, key, &mut state_ref.participant)
+            {
+                shard.global_hits.fetch_add(1, Ordering::Relaxed);
                 Some(val)
             } else {
                 shard.misses.fetch_add(1, Ordering::Relaxed);
@@ -346,50 +361,89 @@ mod ff_alloc {
             let _ = self.reclaim_step(256);
         }
 
-        /// Inserts or updates `(key, value)` in both the caller's TLS L1 cache and global `T2`.
+        /// Inserts or updates `(key, value)` with standard zero-heuristic CLOCK/SIEVE control.
         #[inline]
         pub fn insert(&self, key: K, value: V, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) {
+            let _ = self.insert_with_control(key, value, EntryControl::standard(), handle);
+        }
+
+        /// Inserts or updates `(key, value)` under explicit [`EntryControl`].
+        #[inline]
+        pub fn insert_with_control(
+            &self,
+            key: K,
+            value: V,
+            control: EntryControl,
+            handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>,
+        ) -> bool {
             let hash = self.anchor.core.hash_key(&key);
-            let op_count = {
+            let inv_epoch = self.anchor.core.invalidate_epoch();
+            let (inserted, op_count) = {
                 let mut state = handle.inner.borrow_mut();
                 state.op_count = state.op_count.wrapping_add(1);
+                state.cache.sync_epoch(inv_epoch);
                 let state_ref = &mut *state;
-                state_ref.cache.put(hash, key.clone(), value.clone());
-                let _ = self.anchor.core.put(
+                let ok = self.anchor.core.put_with_control(
                     hash,
-                    key,
-                    value,
+                    key.clone(),
+                    value.clone(),
+                    control,
                     &self.anchor.domain,
                     &mut state_ref.participant,
                     Some(&mut state_ref.batch),
                 );
-                state_ref.op_count
+                if ok && !control.strict_priority {
+                    let set_ver = self.anchor.core.set_version(hash);
+                    state_ref.cache.put(hash, set_ver, key, value);
+                } else {
+                    state_ref.cache.remove(hash, &key);
+                }
+                (ok, state_ref.op_count)
             };
             self.maybe_reclaim_on_write(op_count);
+            inserted
         }
 
-        /// Pins a high-priority entry directly into hot tier `T0` and caller's L1 TLS cache.
-        pub fn warmup(&self, key: K, value: V, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) {
-            let hash = self.anchor.core.hash_key(&key);
-            let op_count = {
-                let mut state = handle.inner.borrow_mut();
-                state.op_count = state.op_count.wrapping_add(1);
-                let state_ref = &mut *state;
-                state_ref.cache.put(hash, key.clone(), value.clone());
-                let _ = self.anchor.core.put_t0(
-                    hash,
-                    key,
-                    value,
-                    &self.anchor.domain,
-                    &mut state_ref.participant,
-                    Some(&mut state_ref.batch),
-                );
-                state_ref.op_count
-            };
-            self.maybe_reclaim_on_write(op_count);
+        /// Explicitly inserts and pins `(key, value)` as non-evictable at `priority`.
+        pub fn insert_pinned(
+            &self,
+            key: K,
+            value: V,
+            priority: u8,
+            handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>,
+        ) -> bool {
+            self.insert_with_control(key, value, EntryControl::pinned(priority), handle)
         }
 
-        /// Removes `key` from all tiers globally and invalidates all threads' L1 caches.
+        /// Increments the explicit non-evictable pin reference count of `key`.
+        pub fn pin(&self, key: &K, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) -> bool {
+            let hash = self.anchor.core.hash_key(key);
+            let mut state = handle.inner.borrow_mut();
+            self.anchor.core.pin_key(hash, key, &mut state.participant)
+        }
+
+        /// Decrements the explicit pin reference count of `key`.
+        pub fn unpin(&self, key: &K, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) -> bool {
+            let hash = self.anchor.core.hash_key(key);
+            let mut state = handle.inner.borrow_mut();
+            self.anchor.core.unpin_key(hash, key, &mut state.participant)
+        }
+
+        /// Updates the explicit Belady MIN lookahead `next_use_dist` for `key`.
+        pub fn set_lookahead(
+            &self,
+            key: &K,
+            next_use_dist: u32,
+            handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>,
+        ) -> bool {
+            let hash = self.anchor.core.hash_key(key);
+            let mut state = handle.inner.borrow_mut();
+            self.anchor
+                .core
+                .set_lookahead(hash, key, next_use_dist, &mut state.participant)
+        }
+
+        /// Removes `key` globally and invalidates all threads' L1 caches in O(1).
         pub fn remove(&self, key: &K, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) -> bool {
             let hash = self.anchor.core.hash_key(key);
             let mut state = handle.inner.borrow_mut();
@@ -412,9 +466,11 @@ mod ff_alloc {
             F: FnMut(&V) -> V,
         {
             let hash = self.anchor.core.hash_key(key);
+            let inv_epoch = self.anchor.core.invalidate_epoch();
             let (updated, op_count) = {
                 let mut state = handle.inner.borrow_mut();
                 state.op_count = state.op_count.wrapping_add(1);
+                state.cache.sync_epoch(inv_epoch);
                 let state_ref = &mut *state;
                 let updated = self.anchor.core.fetch_update(
                     hash,
@@ -425,7 +481,10 @@ mod ff_alloc {
                     f,
                 );
                 if let Some(ref v) = updated {
-                    state_ref.cache.put(hash, key.clone(), v.clone());
+                    let set_ver = self.anchor.core.set_version(hash);
+                    state_ref.cache.put(hash, set_ver, key.clone(), v.clone());
+                } else {
+                    state_ref.cache.remove(hash, key);
                 }
                 (updated, state_ref.op_count)
             };
@@ -433,30 +492,25 @@ mod ff_alloc {
             updated
         }
 
-        /// Clears all tiers and invalidates all registered TLS L1 caches.
+        /// Clears all entries and invalidates all registered TLS L1 caches in O(1).
         pub fn clear(&self) {
             self.anchor.core.clear(&self.anchor.domain);
         }
 
-        /// Advances the global epoch and reclaims all retired slab entries whose grace period elapsed.
+        /// Advances the global epoch and sweeps all retired slab entries.
         pub fn reclaim(&self) -> usize {
             self.anchor.core.reclaim_all(&self.anchor.domain)
         }
 
-        /// Returns a snapshot aggregating sharded per-thread hits and global core counters.
+        /// Returns aggregated per-thread read counters and global engine statistics.
         pub fn stats(&self) -> CacheStatsSnapshot {
             let mut snap = self.anchor.core.core_stats();
             self.stats.aggregate_reads(&mut snap);
             snap
         }
 
-        /// Exposes the packed dynamic threshold register.
-        pub fn blackjack(&self) -> &crate::core::blackjack::PackedBlackjack {
-            &self.anchor.core.blackjack
-        }
-
         /// Exposes the underlying [`DualCacheCore`].
-        pub fn core(&self) -> &DualCacheCore<K, V, P, T0_CAP, T1_CAP, T2_CAP, TOTAL_CAP> {
+        pub fn core(&self) -> &DualCacheCore<K, V, SETS, WAYS, TOTAL_CAP> {
             &self.anchor.core
         }
     }
@@ -465,14 +519,12 @@ mod ff_alloc {
     impl<
         K,
         V,
-        P: CachePolicy + Send + Sync + 'static,
-        const T0_CAP: usize,
-        const T1_CAP: usize,
-        const T2_CAP: usize,
+        const SETS: usize,
+        const WAYS: usize,
         const TLS_CAP: usize,
         const TOTAL_CAP: usize,
         const MAX_THREADS: usize,
-    > Drop for DualCacheFF<K, V, P, T0_CAP, T1_CAP, T2_CAP, TLS_CAP, TOTAL_CAP, MAX_THREADS>
+    > Drop for DualCacheFF<K, V, SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>
     {
         fn drop(&mut self) {
             self.daemon_active.store(false, Ordering::Release);

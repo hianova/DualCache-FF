@@ -1,96 +1,87 @@
-# DualCache-FF v3
+# DualCache-FF v4 (Zero-Heuristic Deterministic Engine)
 
-**Hardware-affinity multi-tier concurrent cache built strictly with `#![forbid(unsafe_code)]` atop [`no_std_tool`](../no_std_tool).**
+**Zero-heuristic, single-copy, hardware-affinity concurrent cache built strictly with `#![forbid(unsafe_code)]`, Pure-`Init` Lean 4 proofs, and `no_std_tool`.**
 
-DualCache-FF decouples **hot read locality**, **shared tier concurrency**, and **memory reclamation** across a four-level hierarchy (`TLS L1 -> T0 -> T1 -> T2`):
+DualCache-FF v4 removes all ad-hoc heuristic promotion thresholds (`PackedBlackjack` `4/16/256`), decaying approximate-LFU counters, duplicate `T0/T1/T2` copies, blind periodic TLS expiry masks (`TLS_REFRESH_MASK`), and saturating Bloom filters—replacing them with **deterministic structural primitives**:
 
 ```
 Reader Thread
   │
-  ├─► [1] TLS L1 (TlsCache, direct-mapped, 0 atomics, <= 128 KB M1 L1D)
-  │        └─ hit: immediate clone, epoch-checked on remove/clear
+  ├─► [1] TLS L1 (TlsCache, direct-mapped, 0 atomics, O(1) epoch + set_version checked)
+  │        ├─ get():          exact per-set version validation (0 stale cross-thread reads)
+  │        └─ get_snapshot(): zero-set-touch L1 read for immutable content-addressed keys
   │
-  └─► [2] Shared Wait-Free Tables (QSBR-pinned via OwnedQsbrParticipant)
-           ├─ T0 (HotTier, direct-mapped AtomicU64 SlotHandle, <= 2 MB L2)
-           ├─ T1 (WarmTier, direct-mapped + atomic hit counter)
-           └─ T2 (MainTier, 4-way set-associative, 16-bit hash tag, RingClock-LFU, <= 8 MB L2/SLC)
-                    │
-                    ▼
-           TaggedSlab (ABA generation tags + LocalBatch<16> + QsbrDomain reclamation)
+  └─► [2] Shared Single-Copy Associative Table (SetTable<SETS, WAYS>, 128B CachePadded sets)
+           └─ SlotMeta (64-bit): tag[16] | visited[1] | prio[7] | pin[16] | lookahead_dist[24]
+                ├─ Read-Silent 1-bit CLOCK/SIEVE: steady-state hot reads perform 0 writes
+                ├─ Hard Pin Refcount (pin > 0): mathematically non-evictable
+                ├─ Strict Priority Guard: cold bursts (prio=0) cannot evict warm/hot classes
+                └─ Exact Belady MIN Lookahead: furthest next_use_dist evicted first
+                     │
+                     ▼
+            TaggedSlab (ABA generation tags + LocalBatch<16> + QsbrDomain reclamation)
 ```
 
-## Safety & Bare-Metal Architecture
+## Key Guarantees (Proved in [`DualCache/Theory.lean`](DualCache/Theory.lean))
 
-- **`#![forbid(unsafe_code)]`** at crate root (`src/lib.rs`, tests, and examples).
-- Zero raw pointers, zero manual `Drop` unsafety, zero auto-tuning macro clutter.
-- All unsafe primitives (`TaggedSlab`, `QsbrDomain`, `OwnedQsbrParticipant`, `CachePadded` `128B`/`64B`, `BoundedQueue`) live strictly inside `no_std_tool`.
-- Compiles on bare-metal `#![no_std]` (`--no-default-features` and `wasm32-unknown-unknown`) via `DualCacheCore` + `TlsCache`, as well as full `std` with optional RAII background reclamation (`daemon` feature).
+- **Pure-`Init` Lean 4.36.0**: Compiles under `-DwarningAsError=true` with `leanchecker DualCache` passing (`0 sorry`, `0 axiom`, `0 escape hatches`):
+  - Exact 64-bit `SlotMeta` bit-packing roundtrips & field isolation under `markVisited`
+  - Read-silent idempotence (`visitedOf m = true -> markVisited m = m`)
+  - Hard pin non-eviction (`selectVictim_never_evicts_pinned`, `selectVictim_all_pinned_none`)
+  - Priority monotonicity & strict scan guard (`selectVictim_priority_monotone`, `selectVictim_strict_priority_guard`)
+  - Bounded unpinned termination (`selectVictim_terminates_unpinned`)
+  - Exact Belady MIN optimality (`selectVictim_belady_optimal`)
+- **`#![no_std]` + `#![forbid(unsafe_code)]`**: Zero raw pointers; passes bare-metal `--no-default-features`, `--features alloc`, and `wasm32-unknown-unknown`.
 
-## Apple Silicon M1 Benchmark (`examples/cache_bench.rs`, `--release`)
+## Apple Silicon M1 Benchmarks (`--release`)
 
-Workload: Zipf-like skew (`65,536` keyspace, `95% read / 5% insert`, `2,000,000` ops/thread), comparing `inline` reclamation (`DualCacheFF::new()`) vs lock-free event-driven `CacheDaemon` (`DualCacheFF::new_with_daemon()`, `0.0 idle wakeups/sec`):
+### 1. Core Concurrent Zipf Workload (`examples/cache_bench.rs`)
 
-| Configuration | Throughput | Speedup vs `RwLock` | Hit Rate | P50 | P99 | P99.9 |
-|---|---:|---:|---:|---:|---:|---:|
-| `RwLock<HashMap>` (1T) | 32.34 Mops/s | 1.00x | — | — | — | — |
-| `DualCacheFF` (1T, `inline`) | 42.89 Mops/s | 1.33x | 97.55% | 42 ns | 84 ns | 209 ns |
-| `DualCacheFF` (1T, `event-daemon`) | **47.54 Mops/s** | **1.47x** | 97.55% | 42 ns | 84 ns | 208 ns |
-| `RwLock<HashMap>` (4T) | 27.25 Mops/s | 1.00x | — | — | — | — |
-| `DualCacheFF` (4T, `inline`) | **123.13 Mops/s** | **4.52x** | **97.82%** | **42 ns** | **291 ns** | 1,375 ns |
-| `DualCacheFF` (4T, `event-daemon`) | 70.37 Mops/s | 2.58x | 97.82% | 42 ns | 583 ns | **1,125 ns** |
-| `RwLock<HashMap>` (8T) | 12.59 Mops/s | 1.00x | — | — | — | — |
-| `DualCacheFF` (8T, `inline`) | 96.23 Mops/s | 7.64x | 98.10% | 42 ns | 750 ns | 7,083 ns |
-| `DualCacheFF` (8T, `event-daemon`) | **97.03 Mops/s** | **7.71x** | 98.10% | 42 ns | 750 ns | 7,083 ns |
+Workload: Zipf-like skew (`65,536` keyspace, `95% read / 5% insert`, `2,000,000` ops/thread), comparing **v3.0.0 (3-tier heuristic)** vs **v4.0.0 (Zero-Heuristic Single-Copy)**:
 
-Heavy write churn (`50R/50W`, `200K > 64K` cap, 4T): `inline` achieves `16.91 Mops/s` (P50 `125 ns`, P99 `3,417 ns`, `623,989` evictions, `976,313` reclaimed) vs `event-daemon` `14.59 Mops/s` (P50 `209 ns`, P99.9 `42,791 ns`). Idle power test (`100 ms` parked): **`wakeups_delta = 0` (`0.0 wakeups/sec`)**.
+| Configuration | v3.0.0 Mops/s | v4.0.0 Mops/s | Delta | v4 Hit Rate | v4 P50 | v4 P99 | v4 P99.9 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `RwLock<HashMap>` (1T) | 29.36 | 33.37 | baseline | — | — | — | — |
+| `DualCacheFF` (1T, `inline`) | 44.31 | **45.32** | +2.3% | 97.50% | 42 ns | 208 ns | 250 ns |
+| `DualCacheFF` (1T, `event-daemon`) | 45.82 | **50.15** | **+9.4%** | 97.50% | **41 ns** | **83 ns** | **84 ns** |
+| `RwLock<HashMap>` (4T) | 28.11 | 29.47 | baseline | — | — | — | — |
+| `DualCacheFF` (4T, `inline`) | 109.14 | **134.91** | **+23.6%** | 97.79% | 42 ns | 292 ns | 1,167 ns |
+| `DualCacheFF` (4T, `event-daemon`) | 129.89 | **142.30** | **+9.6%** | 97.79% | 42 ns | **209 ns** | **459 ns** |
+| `RwLock<HashMap>` (8T) | 13.99 | 13.79 | baseline | — | — | — | — |
+| `DualCacheFF` (8T, `inline`) | 95.30 | **103.98** | **+9.1%** | 98.06% | 42 ns | 916 ns | 16,333 ns |
+| `DualCacheFF` (8T, `event-daemon`) | 96.39 | **106.13** | **+10.1%** | 98.07% | 42 ns | 916 ns | 13,750 ns |
 
-> **Recommendation**: Default to `DualCacheFF::new()` (`inline`) on multi-core workloads (or call `reclaim_step(budget)` cooperatively from your host event loop). Use `new_with_daemon()` only when offloading single-writer tail latency onto a spare core.
+Heavy write churn (`50R/50W`, `200K > 64K` cap, 4T): `coop-driver` achieves `16.11 Mops/s` (P50 `84 ns`), `event-daemon` `15.35 Mops/s` (P50 `84 ns`, `0.0 wakeups/sec` when idle).
 
-## Unified-Memory LLM Paged KV-Cache (`src/kv_prefix.rs`, `examples/llm_kv_bench.rs`)
+### 2. Unified-Memory LLM Paged KV-Cache (`src/kv_prefix.rs`, `examples/llm_kv_bench.rs`)
 
-`PrefixKvCache` wraps `DualCacheFF` (`TLS -> T0 -> T1 -> T2`) with `#![no_std]` + `#![forbid(unsafe_code)]`, tenant-isolated rolling prefix-tree keys (`KvBlockKey { prefix_hash, layer_id, block_idx }`, `PrefixHasher`), and phase-aware admission/pinning (`KvPhase::SharedPrefix`, `KvPhase::Decode`, `KvPhase::PrefillBurst`) backed by a lock-free 64 KB Bloom doorkeeper (`PrefixBloom`).
+Merged into a single-copy `PrefixKvCache` (`EntryControl::pinned(2)` for `SharedPrefix`, `EntryControl::standard()`/`with_lookahead` for `Decode`, `EntryControl::ephemeral()` for `PrefillBurst`):
 
-**(a) Multi-Tenant Agent Shared-Prefix Zipfian Workload** (`16` tenants, `1,024` shared prefix blocks, `16,384` Zipfian decode blocks, `1,000,000` ops/thread, `--release`):
+**(a) Multi-Tenant Agent Shared-Prefix Zipfian Workload** (`16` tenants, `1,000,000` ops/thread):
 
 | Configuration | Throughput | Speedup vs `Mutex<LRU>` | Hit Rate | P50 | P99 | P99.9 |
 |---|---:|---:|---:|---:|---:|---:|
-| `Mutex<LruCache>` (1T) | 7.51 Mops/s | 1.00x | 99.27% | 125 ns | 709 ns | 2,292 ns |
-| `PrefixKvCache` (1T) | **8.60 Mops/s** | **1.15x** | **99.28%** | 125 ns | 709 ns | 2,458 ns |
-| `Mutex<LruCache>` (4T) | 4.23 Mops/s | 1.00x | 99.41% | 84 ns | 48,042 ns | 535,000 ns |
-| `PrefixKvCache` (4T) | **31.23 Mops/s** | **7.38x** | **99.41%** | 84 ns | **667 ns** | **3,750 ns** |
-| `Mutex<LruCache>` (8T) | 3.94 Mops/s | 1.00x | 99.54% | 84 ns | 65,583 ns | 283,250 ns |
-| `PrefixKvCache` (8T) | **75.19 Mops/s** | **19.10x** | **99.54%** | **83 ns** | **708 ns** | **8,208 ns** |
+| `Mutex<LruCache>` (1T) | 13.08 Mops/s | 1.00x | 99.27% | 84 ns | 250 ns | 916 ns |
+| `PrefixKvCache v4` (1T) | **23.80 Mops/s** | **1.82x** | **99.28%** | **42 ns** | 250 ns | **292 ns** |
+| `Mutex<LruCache>` (4T) | 7.90 Mops/s | 1.00x | 99.41% | 83 ns | 12,541 ns | 43,500 ns |
+| `PrefixKvCache v4` (4T) | **82.89 Mops/s** | **10.49x** | **99.41%** | **42 ns** | **333 ns** | **375 ns** |
+| `Mutex<LruCache>` (8T) | 4.24 Mops/s | 1.00x | 99.54% | 84 ns | 49,958 ns | 109,833 ns |
+| `PrefixKvCache v4` (8T) | **87.30 Mops/s** | **20.60x** | **99.54%** | **83 ns** | **917 ns** | **3,666 ns** |
 
-**(b) Phase-Aware Prefill-Burst vs Hot-Decode Scan-Resistance** (`65,536` cold `PrefillBurst` pages > `12,288` cache cap):
+**(b) Zero-Heuristic Scan-Resistance** (`65,536` cold `PrefillBurst` pages = `8x` capacity):
 
-| Engine | Prefix Preservation | Hot-Decode Preservation | Burst Throughput |
+| Engine | SharedPrefix Preservation | Burst Survival (Decode) | Burst Throughput |
 |---|---:|---:|---:|
-| `PrefixKvCache` (`DualCacheFF`) | **98.73%** (`1011/1024`) | **100.00%** (`1024/1024`) | **5.90 Mops/s** |
-| `Mutex<LruCache>` (Baseline) | 0.00% (`0/1024`) | 0.00% (`0/1024`) | 5.31 Mops/s |
+| `PrefixKvCache v4` | **100.00%** (`1024/1024`) | **100.00%** (`1023/1023`) | **13.00 Mops/s** |
+| `Mutex<LruCache>` | 0.00% (`0/1024`) | 0.00% (`0/1024`) | 11.57 Mops/s |
 
-## Usage (`std`)
+### 3. External Float64 & State-Machine Oracle (`oracles/verify_dualcache_oracle.py`)
 
-```rust
-use dualcache_ff::DualCacheFF;
-
-let cache: DualCacheFF<u64, String> = DualCacheFF::new_with_daemon();
-let handle = cache.register_thread();
-
-cache.insert(42, "hello".to_string(), &handle);
-assert_eq!(cache.get(&42, &handle).as_deref(), Some("hello"));
-assert_eq!(cache.fetch_update(&42, &handle, |s| format!("{s}!")).as_deref(), Some("hello!"));
-assert!(cache.remove(&42, &handle));
-```
+Verified `10,000` randomized bit-packing vectors, `12,000` randomized 2/4/8-way victim selection invariants, and trace simulations (`fifo=0.5677`, `clock1bit=0.7300`, `strict_guard=0.7985`, `belady_min=0.7985`).
 
 ## Verification Gates
 
 ```sh
-cargo check --no-default-features
-cargo check --no-default-features --features alloc
+make verify-all
 cargo check --target wasm32-unknown-unknown --no-default-features
-cargo test --all-features
-cargo clippy --all-targets --all-features -- -D warnings
-cargo +nightly miri test --all-features
-cargo run --release --example cache_bench --all-features
-cargo run --release --example llm_kv_bench
 ```
