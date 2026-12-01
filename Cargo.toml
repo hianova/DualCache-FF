@@ -1,8 +1,8 @@
 [package]
 name = "dualcache-ff"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2024"
-description = "Zero-heuristic single-copy concurrent cache with #![forbid(unsafe_code)], read-silent 1-bit CLOCK/SIEVE, explicit Belady lookahead/pinning, and Lean 4 proofs"
+description = "Zero-heuristic single-copy concurrent cache with #![forbid(unsafe_code)], RadixAttention prefix tree, 2-level timer wheel, cold-tier compression, and Lean 4 proofs"
 license = "MIT OR Apache-2.0"
 keywords = ["cache", "concurrent", "lock-free", "qsbr", "no_std"]
 categories = ["caching", "concurrency", "no-std"]
@@ -17,12 +17,20 @@ daemon = ["std"]
 no_std_tool = { path = "../no_std_tool", default-features = false }
 ahash = { version = "0.8", default-features = false }
 
+[dev-dependencies]
+moka = { version = "0.12", features = ["sync"] }
+quick_cache = "0.6"
+
 [[example]]
 name = "cache_bench"
 required-features = ["std"]
 
 [[example]]
 name = "llm_kv_bench"
+required-features = ["std"]
+
+[[example]]
+name = "competitor_bench"
 required-features = ["std"]
 
 [lints.rust]

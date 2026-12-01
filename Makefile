@@ -1,4 +1,4 @@
-# DualCache-FF v4 — Zero-Heuristic Deterministic Single-Copy Cache
+# DualCache-FF v5.0.0 — Zero-Heuristic Deterministic Single-Copy Cache
 
 LEAN ?= $(shell command -v lean || echo $(HOME)/.elan/bin/lean)
 LEANCHECKER ?= $(shell command -v leanchecker || echo $(HOME)/.elan/bin/leanchecker)
@@ -6,7 +6,7 @@ CARGO ?= cargo
 PYTHON ?= python3
 
 BUILD_LEAN := $(abspath build/lean)
-OLEANS := $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache.olean
+OLEANS := $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean $(BUILD_LEAN)/DualCache.olean
 
 .PHONY: all lean check test clippy oracle verify-all clean
 
@@ -23,7 +23,11 @@ $(BUILD_LEAN)/DualCache/Theory.olean: DualCache/Theory.lean
 	@mkdir -p $(BUILD_LEAN)/DualCache
 	LEAN_PATH="$(BUILD_LEAN)" $(LEAN) -DwarningAsError=true -R . -o $@ $<
 
-$(BUILD_LEAN)/DualCache.olean: DualCache.lean $(BUILD_LEAN)/DualCache/Theory.olean
+$(BUILD_LEAN)/DualCache/V5Theorems.olean: DualCache/V5Theorems.lean
+	@mkdir -p $(BUILD_LEAN)/DualCache
+	LEAN_PATH="$(BUILD_LEAN)" $(LEAN) -DwarningAsError=true -R . -o $@ $<
+
+$(BUILD_LEAN)/DualCache.olean: DualCache.lean $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean
 	@mkdir -p $(BUILD_LEAN)
 	LEAN_PATH="$(BUILD_LEAN)" $(LEAN) -DwarningAsError=true -R . -o $@ $<
 
@@ -41,7 +45,7 @@ oracle:
 	$(PYTHON) oracles/verify_dualcache_oracle.py
 
 verify-all: lean test clippy oracle
-	@echo "[ALL GATES PASSED] DualCache-FF v4 Zero-Heuristic verification complete."
+	@echo "[ALL GATES PASSED] DualCache-FF v5.0.0 Zero-Heuristic verification complete."
 
 clean:
 	rm -rf build

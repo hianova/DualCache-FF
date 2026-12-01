@@ -145,7 +145,7 @@ fn deterministic_zero_eviction_scan_resistance_under_cold_prefill_flood() {
 
     const NUM_PREFIX: usize = 128;
     const NUM_HOT_DECODE: usize = 64;
-    const FLOOD_PAGES: usize = 16_384; // 32x 512-slot global capacity
+    let flood_pages: usize = if cfg!(miri) { 1024 } else { 16_384 }; // 32x 512-slot global capacity (2x under Miri)
 
     let mut prefix_keys = Vec::with_capacity(NUM_PREFIX);
     for i in 0..NUM_PREFIX {
@@ -182,7 +182,7 @@ fn deterministic_zero_eviction_scan_resistance_under_cold_prefill_flood() {
     }
 
     // Flood with 32x capacity of cold PrefillBurst blocks (strict_priority=true, priority=0).
-    for i in 0..FLOOD_PAGES {
+    for i in 0..flood_pages {
         let burst_hash = KvBlockKey::chain_hash(0, 999, &[0xDEAD_0000 + i as u32]);
         let key = KvBlockKey::new(burst_hash, (i % 8) as u16, (i % 1024) as u32);
         let _ = cache.insert(
@@ -233,7 +233,7 @@ fn deterministic_zero_eviction_scan_resistance_under_cold_prefill_flood() {
     let stats = cache.stats();
     assert_eq!(stats.prefix_inserts, NUM_PREFIX as u64);
     assert_eq!(stats.decode_inserts, (NUM_HOT_DECODE + 1) as u64);
-    assert_eq!(stats.burst_inserts, FLOOD_PAGES as u64);
+    assert_eq!(stats.burst_inserts, flood_pages as u64);
     assert!(stats.evictions > 0);
     assert!(stats.reclaimed > 0);
 }

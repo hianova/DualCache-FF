@@ -1,6 +1,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! `dualcache-ff` v4 — Zero-heuristic deterministic single-copy concurrent cache.
+//! `dualcache-ff` v5 — Zero-heuristic deterministic single-copy concurrent cache.
 //!
 //! Built strictly with `#![forbid(unsafe_code)]`, delegating QSBR epoch reclamation,
 //! `128B`/`64B` cache-line alignment, and ABA-tagged slab storage to `no_std_tool`.
@@ -12,19 +12,31 @@
 //! - **Explicit Structural Control (`EntryControl`)**: hard non-evictable pin refcounts,
 //!   priority-monotone admission guards, and exact Belady MIN lookahead (`next_use_dist`)
 //! - **Per-Set Version-Validated L1 TLS** for zero-stale exact reads
+//! - **v5 Structural Primitives**:
+//!   - [`radix`]: Multi-tenant RadixAttention prefix tree with ancestor non-eviction pinning
+//!   - [`timer_wheel`]: Bare-metal 2-level hierarchical hashed timer wheel & [`TtlDualCache`]
+//!   - [`cold_tier`]: Zero-alloc lossless bit-packed / Gorilla float / symmetric INT4-INT8 cold-tier codecs
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod cold_tier;
 pub mod core;
 pub mod kv_prefix;
+pub mod radix;
+pub mod timer_wheel;
 pub mod tls;
 
 #[cfg(feature = "daemon")]
 pub mod daemon;
 
+pub use crate::cold_tier::{
+    QuantBits, abs_f32, bit_packed_byte_len, dequantize_scalar_sym, frame_of_reference_width,
+    minimal_bit_width, quantize_error_bound, quantize_scale, quantize_scalar_sym,
+    slice_max_abs_f32, slice_min_max_u64, unpack_u64_from_bytes,
+};
 pub use crate::core::config::{
     DEFAULT_MAX_THREADS, DEFAULT_SETS, DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DEFAULT_WAYS,
     EntryControl, MAX_LOOKAHEAD_DIST, MAX_PRIORITY,
@@ -32,12 +44,32 @@ pub use crate::core::config::{
 pub use crate::core::engine::{CacheEntry, CacheStatsSnapshot, DualCacheCore, PinSource};
 pub use crate::core::policy::{VictimDecision, select_victim_in_set};
 pub use crate::kv_prefix::{KvBlockKey, KvCacheStats, KvPageHandle, KvPageMeta, KvPhase, PrefixHasher};
+pub use crate::radix::{
+    RadixNode, RadixNodeId, attach_child_ref, attach_pin, can_evict_node, detach_child_ref,
+    detach_pin,
+};
+pub use crate::timer_wheel::{
+    DEFAULT_L0_BUCKETS, DEFAULT_L1_BUCKETS, FixedTimerWheel, TimerToken, is_deadline_eligible,
+    is_token_generation_live,
+};
 pub use crate::tls::TlsCache;
 
 #[cfg(feature = "alloc")]
+pub use crate::cold_tier::{
+    BitPackedU64Page, ColdPage, ColdTierStats, ColdTierStore, ColdValue, KvInt4PageData,
+    KvInt8PageData, LosslessFloat32Page, LosslessFloatPage, QuantizedKvPage,
+};
+#[cfg(feature = "alloc")]
 pub use crate::kv_prefix::{DefaultPrefixKvCache, KvTlsHandle, PrefixKvCache};
 #[cfg(feature = "alloc")]
+pub use crate::radix::{PrefixMatch, RadixPrefixTree};
+#[cfg(feature = "alloc")]
+pub use crate::timer_wheel::{TimerWheel, TtlDualCache, TtlTlsHandle, TtlValue, WheelToken};
+#[cfg(feature = "alloc")]
 pub use crate::tls::TlsHandle;
+
+#[cfg(feature = "std")]
+pub use crate::radix::{DefaultRadixKvCache, RadixKvCache};
 
 #[cfg(feature = "alloc")]
 mod ff_alloc {

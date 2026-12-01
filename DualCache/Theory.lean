@@ -22,9 +22,6 @@ theorem installing_is_sentinel : INSTALLING_RAW % 4294967296 = SENTINEL_IDX := b
 
 /-- Bit-field constants matching `DualCache-FF/src/core/policy.rs`. -/
 def POW16 : Nat := 65536
-def POW17 : Nat := 131072
-def POW24 : Nat := 16777216
-def POW40 : Nat := 1099511627776
 def PRIO_BOUND : Nat := 128
 def DIST_BOUND : Nat := 16777216
 
@@ -199,14 +196,12 @@ structure SlotState where
   prio : Nat
   pin : Nat
   dist : Nat
-  deriving DecidableEq, Repr
 
 /-- Result of deterministic victim selection. -/
 structure VictimDecision where
   way : Nat
   nextHand : Nat
   clearCount : Nat
-  deriving DecidableEq, Repr
 
 /-- Indexed representation preserving original way indices across hand rotation. -/
 def indexedSlots (metas : List SlotState) : List (Nat × SlotState) :=
