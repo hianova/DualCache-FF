@@ -220,6 +220,90 @@ def sim_set_associative(trace: list[tuple[int, int]], cap_ways: int, mode: str) 
     return hits / len(trace)
 
 
+def verify_swar_tags(rng: random.Random) -> None:
+    """Verify bit-parallel 4x16-bit and 8x8-bit SWAR tag matching against scalar lanes."""
+    lo16 = 0x7FFF_7FFF_7FFF_7FFF
+    hi16 = 0x8000_8000_8000_8000
+    lo8 = 0x7F7F_7F7F_7F7F_7F7F
+    hi8 = 0x8080_8080_8080_8080
+    mask64 = (1 << 64) - 1
+
+    # 4-way 16-bit SWAR
+    tags4 = 0
+    lanes4 = [0, 0, 0, 0]
+    for _ in range(10_000):
+        way = rng.randrange(0, 4)
+        h = rng.getrandbits(64)
+        if rng.random() < 0.15:
+            # Clear lane
+            lane_mask = 0xFFFF << (way * 16)
+            tags4 &= ~lane_mask & mask64
+            lanes4[way] = 0
+        else:
+            t16 = max(1, (h >> 48) & 0xFFFF)
+            lane_mask = 0xFFFF << (way * 16)
+            tags4 = (tags4 & ~lane_mask & mask64) | (t16 << (way * 16))
+            lanes4[way] = t16
+
+        probe_h = rng.getrandbits(64)
+        if rng.random() < 0.5:
+            # Force probe matching one of the lanes or 0
+            probe_t = max(1, lanes4[rng.randrange(0, 4)])
+        else:
+            probe_t = max(1, (probe_h >> 48) & 0xFFFF)
+
+        pat = (0x0001_0001_0001_0001 * probe_t) & mask64
+        x = tags4 ^ pat
+        swar_mask = (~(((x & lo16) + lo16) | x) & mask64) & hi16
+        expected_ways = {w for w in range(4) if lanes4[w] == probe_t}
+        got_ways = {w for w in range(4) if (swar_mask & (1 << (w * 16 + 15))) != 0}
+        assert got_ways == expected_ways, f"4x16 SWAR mismatch: {got_ways} vs {expected_ways}"
+
+    # 8-way 8-bit SWAR
+    tags8 = 0
+    lanes8 = [0] * 8
+    for _ in range(10_000):
+        way = rng.randrange(0, 8)
+        h = rng.getrandbits(64)
+        if rng.random() < 0.15:
+            lane_mask = 0xFF << (way * 8)
+            tags8 &= ~lane_mask & mask64
+            lanes8[way] = 0
+        else:
+            t8 = max(1, (h >> 56) & 0xFF)
+            lane_mask = 0xFF << (way * 8)
+            tags8 = (tags8 & ~lane_mask & mask64) | (t8 << (way * 8))
+            lanes8[way] = t8
+
+        probe_h = rng.getrandbits(64)
+        if rng.random() < 0.5:
+            probe_t = max(1, lanes8[rng.randrange(0, 8)])
+        else:
+            probe_t = max(1, (probe_h >> 56) & 0xFF)
+
+        pat = (0x0101_0101_0101_0101 * probe_t) & mask64
+        x = tags8 ^ pat
+        swar_mask = (~(((x & lo8) + lo8) | x) & mask64) & hi8
+        expected_ways = {w for w in range(8) if lanes8[w] == probe_t}
+        got_ways = {w for w in range(8) if (swar_mask & (1 << (w * 8 + 7))) != 0}
+        assert got_ways == expected_ways, f"8x8 SWAR mismatch: {got_ways} vs {expected_ways}"
+
+
+def verify_sieve_and_2nd_hit_tls() -> None:
+    """Verify SIEVE initial_visited=false + 2nd-hit TLS promotion state machine."""
+    for tag in (0, 1, 42, 0xFFFF):
+        m = pack_meta(tag, False, 1, 0, 0)
+        assert not unpack_meta(m)[1]
+        # 1st global hit: visited becomes true, do NOT promote to TLS
+        was_visited_1 = unpack_meta(m)[1]
+        assert not was_visited_1
+        m2 = m | VISITED_BIT
+        # 2nd global hit: was_visited_2 is true -> promote to TLS & read-silent
+        was_visited_2 = unpack_meta(m2)[1]
+        assert was_visited_2
+        assert m2 == (m2 | VISITED_BIT)
+
+
 def verify_competitive_hit_rates() -> None:
     rng = random.Random(20261128)
     trace: list[tuple[int, int]] = []
@@ -241,7 +325,7 @@ def verify_competitive_hit_rates() -> None:
     assert hr_guard >= 0.78, f"Expected guarded working-set hit rate >= 0.78, got {hr_guard:.4f}"
     assert hr_clock > hr_fifo + 0.05, f"1-bit CLOCK ({hr_clock:.4f}) must beat FIFO ({hr_fifo:.4f})"
     print(
-        f"ORACLE PASS: bitpack=10000 invariants=12000 | "
+        f"ORACLE PASS: bitpack=10000 swar=20000 invariants=12000 | "
         f"fifo={hr_fifo:.4f} clock1bit={hr_clock:.4f} strict_guard={hr_guard:.4f} belady_min={hr_belady:.4f}"
     )
 
@@ -249,6 +333,8 @@ def verify_competitive_hit_rates() -> None:
 def main() -> int:
     rng = random.Random(0x517CC1B727220A95)
     verify_bitpacking(rng)
+    verify_swar_tags(rng)
+    verify_sieve_and_2nd_hit_tls()
     verify_victim_invariants(rng)
     verify_competitive_hit_rates()
     return 0

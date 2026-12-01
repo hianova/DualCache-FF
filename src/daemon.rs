@@ -45,6 +45,18 @@ impl CacheDaemon {
         Self::spawn_with_timeout(pending, on_tick, || None)
     }
 
+    /// Spawns a parked background daemon sharing `pending` and an external `wakeups` counter.
+    pub fn spawn_with_wakeups<F>(
+        pending: Arc<AtomicBool>,
+        wakeups: Arc<AtomicU64>,
+        on_tick: F,
+    ) -> Self
+    where
+        F: FnMut() + Send + 'static,
+    {
+        Self::spawn_with_timeout_and_wakeups(pending, wakeups, on_tick, || None)
+    }
+
     /// Spawns a parked background daemon with optional deadline-aware parking (`park_timeout`).
     ///
     /// - When `pending` is set, runs `on_tick()` immediately.
@@ -54,6 +66,19 @@ impl CacheDaemon {
     ///     deadline expires or `pending` is signaled.
     pub fn spawn_with_timeout<F, D>(
         pending: Arc<AtomicBool>,
+        on_tick: F,
+        next_timeout: D,
+    ) -> Self
+    where
+        F: FnMut() + Send + 'static,
+        D: FnMut() -> Option<Duration> + Send + 'static,
+    {
+        Self::spawn_with_timeout_and_wakeups(pending, Arc::new(AtomicU64::new(0)), on_tick, next_timeout)
+    }
+
+    fn spawn_with_timeout_and_wakeups<F, D>(
+        pending: Arc<AtomicBool>,
+        wakeups: Arc<AtomicU64>,
         mut on_tick: F,
         mut next_timeout: D,
     ) -> Self
@@ -62,7 +87,6 @@ impl CacheDaemon {
         D: FnMut() -> Option<Duration> + Send + 'static,
     {
         let running = Arc::new(AtomicBool::new(true));
-        let wakeups = Arc::new(AtomicU64::new(0));
         let deadline_epoch_ns = Arc::new(AtomicU64::new(0));
         let epoch_start = Instant::now();
 
@@ -167,6 +191,12 @@ impl CacheDaemon {
     #[inline]
     pub fn unpark(&self) {
         self.worker_thread.unpark();
+    }
+
+    /// Returns a handle to the underlying daemon [`Thread`] for lock-free unparking.
+    #[inline]
+    pub fn thread(&self) -> &Thread {
+        &self.worker_thread
     }
 
     /// Arms or clears an optional deadline after which the daemon wakes to run `on_tick`.

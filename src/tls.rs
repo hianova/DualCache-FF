@@ -9,10 +9,10 @@ use core::hash::Hash;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "alloc")]
-use no_std_tool::{CachePadded, LocalBatch, OwnedQsbrParticipant, QsbrDomain};
+use no_std_tool::{CachePadded, LocalSlabPool, OwnedQsbrParticipant, QsbrDomain};
 
 #[cfg(feature = "alloc")]
-use crate::core::engine::CacheStatsSnapshot;
+use crate::core::engine::{CacheStatsSnapshot, LocalOpCounters};
 #[cfg(feature = "alloc")]
 use crate::core::tiers::boxed_array_with;
 
@@ -89,12 +89,15 @@ where
         self.current_epoch = current_epoch;
     }
 
-    /// Exact L1 lookup requiring matching `(current_epoch, current_set_version, hash, key)`.
-    ///
-    /// Any cross-thread `insert`, `fetch_update`, eviction, `remove`, or `clear` touching this
-    /// associative set immediately invalidates the stale TLS slot cleanly.
+    /// Exact L1 lookup returning a borrowed reference requiring matching
+    /// `(current_epoch, current_set_version, hash, key)`.
     #[inline(always)]
-    pub fn get_verified(&self, hash: u64, key: &K, current_set_version: u64) -> Option<V> {
+    pub fn get_verified_ref(
+        &self,
+        hash: u64,
+        key: &K,
+        current_set_version: u64,
+    ) -> Option<&V> {
         let slot = &self.slots[Self::index(hash)];
         if let Some(entry) = slot.as_ref()
             && entry.epoch == self.current_epoch
@@ -102,7 +105,32 @@ where
             && entry.hash == hash
             && entry.key == *key
         {
-            return Some(entry.value.clone());
+            return Some(&entry.value);
+        }
+        None
+    }
+
+    /// Exact L1 lookup requiring matching `(current_epoch, current_set_version, hash, key)`.
+    ///
+    /// Any cross-thread `insert`, `fetch_update`, eviction, `remove`, or `clear` touching this
+    /// associative set immediately invalidates the stale TLS slot cleanly.
+    #[inline(always)]
+    pub fn get_verified(&self, hash: u64, key: &K, current_set_version: u64) -> Option<V> {
+        self.get_verified_ref(hash, key, current_set_version)
+            .cloned()
+    }
+
+    /// Zero-set-touch snapshot L1 lookup returning a borrowed reference validated against
+    /// `remove`/`clear` `current_epoch`.
+    #[inline(always)]
+    pub fn get_snapshot_ref(&self, hash: u64, key: &K) -> Option<&V> {
+        let slot = &self.slots[Self::index(hash)];
+        if let Some(entry) = slot.as_ref()
+            && entry.epoch == self.current_epoch
+            && entry.hash == hash
+            && entry.key == *key
+        {
+            return Some(&entry.value);
         }
         None
     }
@@ -110,15 +138,7 @@ where
     /// Zero-set-touch snapshot L1 lookup validated against `remove`/`clear` `current_epoch`.
     #[inline(always)]
     pub fn get_snapshot(&self, hash: u64, key: &K) -> Option<V> {
-        let slot = &self.slots[Self::index(hash)];
-        if let Some(entry) = slot.as_ref()
-            && entry.epoch == self.current_epoch
-            && entry.hash == hash
-            && entry.key == *key
-        {
-            return Some(entry.value.clone());
-        }
-        None
+        self.get_snapshot_ref(hash, key).cloned()
     }
 
     /// Writes `(hash, set_version, key, value)` into the direct-mapped L1 slot.
@@ -154,12 +174,18 @@ where
     }
 }
 
-/// Per-shard cache-padded atomic counters eliminating cross-core counter ping-pong on hot reads.
+/// Per-shard cache-padded atomic counters eliminating cross-core counter ping-pong.
+/// Hot-path operations accumulate into thread-local `u64` counters and flush every 256 ops or on
+/// `Drop`/`flush_stats`.
 #[cfg(feature = "alloc")]
 pub(crate) struct StatsShard {
     pub tls_hits: AtomicU64,
     pub global_hits: AtomicU64,
     pub misses: AtomicU64,
+    pub inserts: AtomicU64,
+    pub evictions: AtomicU64,
+    pub pin_rejects: AtomicU64,
+    pub reclaimed: AtomicU64,
 }
 
 #[cfg(feature = "alloc")]
@@ -169,6 +195,10 @@ impl StatsShard {
             tls_hits: AtomicU64::new(0),
             global_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            pin_rejects: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
         }
     }
 }
@@ -208,11 +238,15 @@ impl<const MAX_THREADS: usize> SharedStats<MAX_THREADS> {
         &self.shards[idx]
     }
 
-    pub fn aggregate_reads(&self, out: &mut CacheStatsSnapshot) {
+    pub fn aggregate_all(&self, out: &mut CacheStatsSnapshot) {
         for shard in &self.shards {
             out.tls_hits += shard.tls_hits.load(Ordering::Relaxed);
             out.global_hits += shard.global_hits.load(Ordering::Relaxed);
             out.misses += shard.misses.load(Ordering::Relaxed);
+            out.inserts += shard.inserts.load(Ordering::Relaxed);
+            out.evictions += shard.evictions.load(Ordering::Relaxed);
+            out.pin_rejects += shard.pin_rejects.load(Ordering::Relaxed);
+            out.reclaimed += shard.reclaimed.load(Ordering::Relaxed);
         }
     }
 }
@@ -220,19 +254,80 @@ impl<const MAX_THREADS: usize> SharedStats<MAX_THREADS> {
 /// Trait implemented internally by `DualCacheCore` holder so `TlsHandle` needs zero `unsafe`.
 #[cfg(feature = "alloc")]
 pub(crate) trait HandleHooks<const M: usize>: Send + Sync {
-    fn drain_batch(&self, batch: &mut LocalBatch<16>);
+    fn drain_pool_on_drop(&self, pool: &mut LocalSlabPool<256, 256>);
     fn domain(&self) -> &QsbrDomain<M>;
 }
 
 #[cfg(feature = "alloc")]
 pub(crate) struct TlsInner<K, V, const TLS_CAP: usize, const MAX_THREADS: usize> {
     pub participant: OwnedQsbrParticipant<MAX_THREADS>,
-    pub batch: LocalBatch<16>,
+    pub pool: Box<LocalSlabPool<256, 256>>,
     pub cache: TlsCache<K, V, TLS_CAP>,
     pub op_count: u64,
+    pub tls_hits: u64,
+    pub global_hits: u64,
+    pub misses: u64,
+    pub engine_ops: LocalOpCounters,
 }
 
-/// Safe RAII per-thread handle owning a QSBR registration, `LocalBatch<16>`, and L1 [`TlsCache`].
+#[cfg(feature = "alloc")]
+impl<K, V, const TLS_CAP: usize, const MAX_THREADS: usize> TlsInner<K, V, TLS_CAP, MAX_THREADS> {
+    #[inline]
+    pub fn flush_counters(&mut self, shard: &StatsShard) {
+        if self.tls_hits != 0 {
+            shard.tls_hits.fetch_add(self.tls_hits, Ordering::Relaxed);
+            self.tls_hits = 0;
+        }
+        if self.global_hits != 0 {
+            shard
+                .global_hits
+                .fetch_add(self.global_hits, Ordering::Relaxed);
+            self.global_hits = 0;
+        }
+        if self.misses != 0 {
+            shard.misses.fetch_add(self.misses, Ordering::Relaxed);
+            self.misses = 0;
+        }
+        if self.engine_ops.inserts != 0 {
+            shard
+                .inserts
+                .fetch_add(self.engine_ops.inserts, Ordering::Relaxed);
+            self.engine_ops.inserts = 0;
+        }
+        if self.engine_ops.evictions != 0 {
+            shard
+                .evictions
+                .fetch_add(self.engine_ops.evictions, Ordering::Relaxed);
+            self.engine_ops.evictions = 0;
+        }
+        if self.engine_ops.pin_rejects != 0 {
+            shard
+                .pin_rejects
+                .fetch_add(self.engine_ops.pin_rejects, Ordering::Relaxed);
+            self.engine_ops.pin_rejects = 0;
+        }
+        if self.engine_ops.reclaimed != 0 {
+            shard
+                .reclaimed
+                .fetch_add(self.engine_ops.reclaimed, Ordering::Relaxed);
+            self.engine_ops.reclaimed = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub fn maybe_flush_counters(&mut self, shard: &StatsShard) {
+        if (self.op_count & 255) == 0 {
+            self.flush_counters(shard);
+        } else if self.engine_ops.pin_rejects == 1
+            && shard.pin_rejects.load(Ordering::Relaxed) == 0
+        {
+            shard.pin_rejects.fetch_add(1, Ordering::Relaxed);
+            self.engine_ops.pin_rejects = 0;
+        }
+    }
+}
+
+/// Safe RAII per-thread handle owning a QSBR registration, `LocalSlabPool<256, 256>`, and L1 [`TlsCache`].
 #[cfg(feature = "alloc")]
 pub struct TlsHandle<K, V, const TLS_CAP: usize, const MAX_THREADS: usize>
 where
@@ -261,9 +356,13 @@ where
         Self {
             inner: RefCell::new(TlsInner {
                 participant,
-                batch: LocalBatch::new(),
+                pool: LocalSlabPool::new_boxed(),
                 cache: TlsCache::new(),
                 op_count: 0,
+                tls_hits: 0,
+                global_hits: 0,
+                misses: 0,
+                engine_ops: LocalOpCounters::default(),
             }),
             stats,
             shard_idx,
@@ -272,9 +371,17 @@ where
         }
     }
 
-    /// Number of L1 thread-local hits recorded by this handle's shard.
+    /// Number of L1 thread-local hits recorded by this handle's shard (including unflushed local hits).
     pub fn tls_hits(&self) -> u64 {
-        self.stats.shard(self.shard_idx).tls_hits.load(Ordering::Relaxed)
+        let flushed = self.stats.shard(self.shard_idx).tls_hits.load(Ordering::Relaxed);
+        let local = self.inner.borrow().tls_hits;
+        flushed + local
+    }
+
+    /// Flushes this handle's buffered non-atomic counters to the shared stats shard.
+    pub fn flush_stats(&self) {
+        let shard = self.stats.shard(self.shard_idx);
+        self.inner.borrow_mut().flush_counters(shard);
     }
 
     /// Forces this handle's L1 cache to drop all locally cached entries.
@@ -292,7 +399,8 @@ where
 {
     fn drop(&mut self) {
         let state = self.inner.get_mut();
-        self.hooks.drain_batch(&mut state.batch);
+        state.flush_counters(self.stats.shard(self.shard_idx));
+        self.hooks.drain_pool_on_drop(&mut state.pool);
         if self.shard_owned {
             self.stats.in_use[self.shard_idx].store(false, Ordering::Release);
         }

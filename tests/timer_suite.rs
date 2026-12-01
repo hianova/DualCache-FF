@@ -311,8 +311,9 @@ fn ttl_dual_cache_lazy_expiry_and_sweep_eviction() {
     assert_eq!(cache.next_deadline_tick(), Some(10));
     assert_eq!(cache.active_timers(), 3);
 
-    // Warm h2's TLS L1 cache at tick 5.
+    // Warm h2's TLS L1 cache at tick 5 (1st read marks visited, 2nd promotes to TLS, 3rd hits TLS).
     assert_eq!(cache.get(&1, &h2, 5).as_deref(), Some("v1"));
+    assert_eq!(cache.get(&1, &h2, 7).as_deref(), Some("v1"));
     assert_eq!(cache.get(&1, &h2, 9).as_deref(), Some("v1"));
     assert!(h2.tls_hits() >= 1);
 

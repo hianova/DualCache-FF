@@ -1,4 +1,4 @@
-# DualCache-FF v5.0.0 — Zero-Heuristic Deterministic Single-Copy Cache
+# DualCache-FF v6.0.0 — Zero-Heuristic Deterministic Single-Copy Cache
 
 LEAN ?= $(shell command -v lean || echo $(HOME)/.elan/bin/lean)
 LEANCHECKER ?= $(shell command -v leanchecker || echo $(HOME)/.elan/bin/leanchecker)
@@ -45,7 +45,7 @@ oracle:
 	$(PYTHON) oracles/verify_dualcache_oracle.py
 
 verify-all: lean test clippy oracle
-	@echo "[ALL GATES PASSED] DualCache-FF v5.0.0 Zero-Heuristic verification complete."
+	@echo "[ALL GATES PASSED] DualCache-FF v6.0.0 Zero-Heuristic verification complete."
 
 clean:
 	rm -rf build

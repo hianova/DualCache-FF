@@ -429,3 +429,31 @@ fn concurrent_8_thread_radix_kv_cache_stress() {
     assert!(cache.evictable_leaves().is_empty());
     let _ = cache.reclaim();
 }
+
+#[test]
+fn longest_prefix_match_into_reuses_buffer_across_shards() {
+    let cache = SmallRadixKvCache::new();
+    let handle = cache.register_thread();
+    let b0 = [1u32, 2, 3];
+    let b1 = [4u32, 5, 6];
+    let b2 = [7u32, 8, 9];
+
+    let mut scratch = Vec::with_capacity(8);
+    let empty_cap = scratch.capacity();
+    assert_eq!(
+        cache.longest_prefix_match_into(42, &[&b0, &b1], &handle, &mut scratch),
+        0
+    );
+    assert!(scratch.is_empty());
+
+    let inserted = cache.insert_prefix_chain(42, &[&b0, &b1, &b2], &handle);
+    assert_eq!(inserted.len(), 3);
+    let matched = cache.longest_prefix_match_into(42, &[&b0, &b1, &b2], &handle, &mut scratch);
+    assert_eq!(matched, 3);
+    assert_eq!(scratch, inserted);
+    assert_eq!(scratch.capacity(), empty_cap);
+
+    assert_eq!(cache.release_branch_leaf_to_root(42, inserted[2].prefix_hash), 3);
+    assert_eq!(cache.evict_unpinned_leaves(10, &handle).len(), 3);
+    let _ = cache.reclaim();
+}

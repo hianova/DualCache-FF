@@ -1,6 +1,6 @@
 [package]
 name = "dualcache-ff"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2024"
 description = "Zero-heuristic single-copy concurrent cache with #![forbid(unsafe_code)], RadixAttention prefix tree, 2-level timer wheel, cold-tier compression, and Lean 4 proofs"
 license = "MIT OR Apache-2.0"

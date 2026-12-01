@@ -4,8 +4,9 @@ pub const DEFAULT_TLS_CAP: usize = 512;
 pub const DEFAULT_SETS: usize = 32_768;
 /// Default associativity (ways per set). Four ways pack into one 128-byte Apple Silicon cache line.
 pub const DEFAULT_WAYS: usize = 4;
-/// Default total backing `TaggedSlab` capacity (`SETS * WAYS` plus transient concurrency headroom).
-pub const DEFAULT_TOTAL_CAP: usize = 262_144;
+/// Default total backing `TaggedSlab` capacity (`SETS * WAYS` plus `1.25×` concurrency headroom
+/// enabled by thread-local `LocalSlabPool` direct recycling).
+pub const DEFAULT_TOTAL_CAP: usize = 163_840;
 /// Default maximum concurrent registered worker slots in the QSBR domain.
 pub const DEFAULT_MAX_THREADS: usize = 64;
 
@@ -34,14 +35,14 @@ pub struct EntryControl {
 }
 
 impl EntryControl {
-    /// Standard cache entry (`priority = 1`, `visited = true`, per-set 1-bit CLOCK/SIEVE).
+    /// Standard SIEVE cache entry (`priority = 1`, `initial_visited = false`, per-set 1-bit SIEVE/CLOCK).
     #[inline(always)]
     pub const fn standard() -> Self {
         Self {
             priority: 1,
             pinned: false,
             next_use_dist: 0,
-            initial_visited: true,
+            initial_visited: false,
             strict_priority: false,
         }
     }

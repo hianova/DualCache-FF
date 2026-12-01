@@ -16,7 +16,9 @@ use alloc::collections::BTreeMap;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "std")]
+use no_std_tool::CachePadded;
 #[cfg(feature = "std")]
 use std::sync::RwLock;
 
@@ -250,6 +252,23 @@ mod radix_alloc {
         /// Computes the longest contiguous resident prefix match for `(tenant_id, blocks)`.
         pub fn longest_prefix_match(&self, tenant_id: u64, blocks: &[&[u32]]) -> PrefixMatch {
             let mut matched_keys = Vec::new();
+            let matched_blocks = self.longest_prefix_match_into(tenant_id, blocks, &mut matched_keys);
+            PrefixMatch {
+                matched_blocks,
+                matched_keys,
+                uncached_tail_start: matched_blocks,
+            }
+        }
+
+        /// Writes the longest contiguous resident prefix match into caller-owned `out_keys`,
+        /// avoiding allocations on empty matches or buffer reuse.
+        pub fn longest_prefix_match_into(
+            &self,
+            tenant_id: u64,
+            blocks: &[&[u32]],
+            out_keys: &mut Vec<KvBlockKey>,
+        ) -> usize {
+            out_keys.clear();
             let mut cur_hash = KvBlockKey::tenant_root_hash(tenant_id);
 
             for (idx, block) in blocks.iter().enumerate() {
@@ -261,15 +280,13 @@ mod radix_alloc {
                 if !node.resident {
                     break;
                 }
-                matched_keys.push(KvBlockKey::new(cur_hash, 0, idx as u32));
+                if out_keys.is_empty() && blocks.len() > out_keys.capacity() {
+                    out_keys.reserve(blocks.len() - out_keys.capacity());
+                }
+                out_keys.push(KvBlockKey::new(cur_hash, 0, idx as u32));
             }
 
-            let matched_blocks = matched_keys.len();
-            PrefixMatch {
-                matched_blocks,
-                matched_keys,
-                uncached_tail_start: matched_blocks,
-            }
+            out_keys.len()
         }
 
         /// Increments `pin_count` on a resident node, returning `false` if missing, non-resident,
@@ -417,8 +434,16 @@ pub use radix_alloc::{PrefixMatch, RadixPrefixTree};
 mod radix_std {
     use super::*;
 
-    /// Thread-safe multi-tenant radix KV-cache combining [`RadixPrefixTree`] with
-    /// [`PrefixKvCache`] for deterministic prefix sharing, tree-aware pinning, and scan resistance.
+    /// Number of tenant-sharded [`RadixPrefixTree`] locks in [`RadixKvCache`].
+    pub const RADIX_SHARDS: usize = 16;
+
+    #[inline(always)]
+    const fn shard_index(tenant_id: u64) -> usize {
+        ((tenant_id ^ (tenant_id >> 4)) as usize) & (RADIX_SHARDS - 1)
+    }
+
+    /// Thread-safe multi-tenant radix KV-cache combining tenant-sharded [`RadixPrefixTree`] locks
+    /// with [`PrefixKvCache`] for deterministic prefix sharing, tree-aware pinning, and scan resistance.
     pub struct RadixKvCache<
         const SETS: usize = DEFAULT_KV_SETS,
         const WAYS: usize = DEFAULT_KV_WAYS,
@@ -426,10 +451,11 @@ mod radix_std {
         const TOTAL_CAP: usize = DEFAULT_TOTAL_CAP,
         const MAX_THREADS: usize = DEFAULT_MAX_THREADS,
     > {
-        tree: RwLock<RadixPrefixTree>,
+        shards: [CachePadded<RwLock<RadixPrefixTree>>; RADIX_SHARDS],
         kv: PrefixKvCache<SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>,
         next_page_id: AtomicU32,
         active_pins: AtomicU64,
+        evict_cursor: AtomicUsize,
     }
 
     /// Convenience alias for [`RadixKvCache`] using default capacities.
@@ -456,13 +482,18 @@ mod radix_std {
         const MAX_THREADS: usize,
     > RadixKvCache<SETS, WAYS, TLS_CAP, TOTAL_CAP, MAX_THREADS>
     {
+        fn init_shards() -> [CachePadded<RwLock<RadixPrefixTree>>; RADIX_SHARDS] {
+            core::array::from_fn(|_| CachePadded::new(RwLock::new(RadixPrefixTree::new())))
+        }
+
         /// Creates a new concurrent [`RadixKvCache`] with inline bounded QSBR reclamation.
         pub fn new() -> Self {
             Self {
-                tree: RwLock::new(RadixPrefixTree::new()),
+                shards: Self::init_shards(),
                 kv: PrefixKvCache::new(),
                 next_page_id: AtomicU32::new(1),
                 active_pins: AtomicU64::new(0),
+                evict_cursor: AtomicUsize::new(0),
             }
         }
 
@@ -470,10 +501,11 @@ mod radix_std {
         #[cfg(feature = "daemon")]
         pub fn new_with_daemon() -> Self {
             Self {
-                tree: RwLock::new(RadixPrefixTree::new()),
+                shards: Self::init_shards(),
                 kv: PrefixKvCache::new_with_daemon(),
                 next_page_id: AtomicU32::new(1),
                 active_pins: AtomicU64::new(0),
+                evict_cursor: AtomicUsize::new(0),
             }
         }
 
@@ -499,14 +531,16 @@ mod radix_std {
             self.kv.try_register_thread()
         }
 
-        fn read_tree(&self) -> std::sync::RwLockReadGuard<'_, RadixPrefixTree> {
-            self.tree
+        #[inline(always)]
+        fn read_shard(&self, tenant_id: u64) -> std::sync::RwLockReadGuard<'_, RadixPrefixTree> {
+            self.shards[shard_index(tenant_id)]
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
-        fn write_tree(&self) -> std::sync::RwLockWriteGuard<'_, RadixPrefixTree> {
-            self.tree
+        #[inline(always)]
+        fn write_shard(&self, tenant_id: u64) -> std::sync::RwLockWriteGuard<'_, RadixPrefixTree> {
+            self.shards[shard_index(tenant_id)]
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
@@ -524,6 +558,28 @@ mod radix_std {
             evicted
         }
 
+        fn evict_from_other_shards(
+            &self,
+            skip_shard: usize,
+            max_evict: usize,
+            handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
+        ) -> usize {
+            let mut total = 0usize;
+            for offset in 1..RADIX_SHARDS {
+                if total >= max_evict {
+                    break;
+                }
+                let sidx = (skip_shard + offset) & (RADIX_SHARDS - 1);
+                let mut tree = self.shards[sidx]
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let evicted =
+                    Self::evict_unpinned_leaves_locked(&mut tree, &self.kv, max_evict - total, handle);
+                total += evicted.len();
+            }
+            total
+        }
+
         /// Inserts and pins a prefix chain for `tenant_id` in both [`RadixPrefixTree`] and
         /// [`PrefixKvCache`] (with [`KvPhase::SharedPrefix`]).
         pub fn insert_prefix_chain(
@@ -532,7 +588,8 @@ mod radix_std {
             blocks: &[&[u32]],
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
         ) -> Vec<KvBlockKey> {
-            let mut tree = self.write_tree();
+            let own_shard = shard_index(tenant_id);
+            let mut tree = self.write_shard(tenant_id);
             let mut keys = Vec::with_capacity(blocks.len());
             let mut parent_hash = KvBlockKey::tenant_root_hash(tenant_id);
             let mut parent_id: Option<RadixNodeId> = None;
@@ -559,9 +616,18 @@ mod radix_std {
 
                     let mut admitted = self.kv.pin_prefix(key, meta, handle);
                     if !admitted {
-                        let evicted = Self::evict_unpinned_leaves_locked(&mut tree, &self.kv, 16, handle);
+                        let evicted =
+                            Self::evict_unpinned_leaves_locked(&mut tree, &self.kv, 16, handle);
                         if !evicted.is_empty() {
                             admitted = self.kv.pin_prefix(key, meta, handle);
+                        } else {
+                            drop(tree);
+                            let other_evicted =
+                                self.evict_from_other_shards(own_shard, 16, handle);
+                            tree = self.write_shard(tenant_id);
+                            if other_evicted > 0 {
+                                admitted = self.kv.pin_prefix(key, meta, handle);
+                            }
                         }
                     }
                     if !admitted {
@@ -585,6 +651,42 @@ mod radix_std {
         }
 
         /// Computes the longest contiguous resident prefix match verified against both
+        /// [`RadixPrefixTree`] and [`PrefixKvCache`] for `tenant_id`, writing keys into `out_keys`.
+        pub fn longest_prefix_match_into(
+            &self,
+            tenant_id: u64,
+            blocks: &[&[u32]],
+            handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
+            out_keys: &mut Vec<KvBlockKey>,
+        ) -> usize {
+            out_keys.clear();
+            if blocks.is_empty() {
+                return 0;
+            }
+            let tree = self.read_shard(tenant_id);
+            let mut cur_hash = KvBlockKey::tenant_root_hash(tenant_id);
+            for (idx, block) in blocks.iter().enumerate() {
+                cur_hash = KvBlockKey::extend_prefix_hash(cur_hash, block);
+                let Some(node) = tree.node(tenant_id, cur_hash) else {
+                    break;
+                };
+                if !node.resident {
+                    break;
+                }
+                let key = KvBlockKey::new(cur_hash, 0, idx as u32);
+                if self.kv.get_for_tenant(tenant_id, &key, handle).is_some() {
+                    if out_keys.is_empty() && blocks.len() > out_keys.capacity() {
+                        out_keys.reserve(blocks.len() - out_keys.capacity());
+                    }
+                    out_keys.push(key);
+                } else {
+                    break;
+                }
+            }
+            out_keys.len()
+        }
+
+        /// Computes the longest contiguous resident prefix match verified against both
         /// [`RadixPrefixTree`] and [`PrefixKvCache`] for `tenant_id`.
         pub fn longest_prefix_match(
             &self,
@@ -592,20 +694,12 @@ mod radix_std {
             blocks: &[&[u32]],
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
         ) -> PrefixMatch {
-            let tree = self.read_tree();
-            let raw = tree.longest_prefix_match(tenant_id, blocks);
-            let mut verified_keys = Vec::with_capacity(raw.matched_keys.len());
-            for key in raw.matched_keys {
-                if self.kv.get_for_tenant(tenant_id, &key, handle).is_some() {
-                    verified_keys.push(key);
-                } else {
-                    break;
-                }
-            }
-            let matched_blocks = verified_keys.len();
+            let mut matched_keys = Vec::new();
+            let matched_blocks =
+                self.longest_prefix_match_into(tenant_id, blocks, handle, &mut matched_keys);
             PrefixMatch {
                 matched_blocks,
-                matched_keys: verified_keys,
+                matched_keys,
                 uncached_tail_start: matched_blocks,
             }
         }
@@ -618,14 +712,28 @@ mod radix_std {
             blocks: &[&[u32]],
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
         ) -> PrefixMatch {
-            let mut tree = self.write_tree();
-            let raw = tree.longest_prefix_match(tenant_id, blocks);
-            let mut verified_keys = Vec::with_capacity(raw.matched_keys.len());
-            for key in raw.matched_keys {
+            if blocks.is_empty() {
+                return PrefixMatch::default();
+            }
+            let mut tree = self.write_shard(tenant_id);
+            let mut verified_keys = Vec::new();
+            let mut cur_hash = KvBlockKey::tenant_root_hash(tenant_id);
+            for (idx, block) in blocks.iter().enumerate() {
+                cur_hash = KvBlockKey::extend_prefix_hash(cur_hash, block);
+                let Some(node) = tree.node(tenant_id, cur_hash) else {
+                    break;
+                };
+                if !node.resident {
+                    break;
+                }
+                let key = KvBlockKey::new(cur_hash, 0, idx as u32);
                 if self.kv.get_for_tenant(tenant_id, &key, handle).is_some()
                     && tree.pin_node(tenant_id, key.prefix_hash)
                 {
                     self.active_pins.fetch_add(1, Ordering::Relaxed);
+                    if verified_keys.is_empty() {
+                        verified_keys.reserve(blocks.len());
+                    }
                     verified_keys.push(key);
                 } else {
                     break;
@@ -646,19 +754,34 @@ mod radix_std {
             tenant_id: u64,
             leaf_prefix_hash: u64,
         ) -> usize {
-            let mut tree = self.write_tree();
+            let mut tree = self.write_shard(tenant_id);
             let released = tree.release_branch_leaf_to_root(tenant_id, leaf_prefix_hash);
             if released > 0 {
-                let cur = self.active_pins.load(Ordering::Relaxed);
-                self.active_pins
-                    .store(cur.saturating_sub(released as u64), Ordering::Release);
+                let _ = self
+                    .active_pins
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(released as u64))
+                    });
             }
             released
         }
 
-        /// Returns a snapshot of all currently resident unpinned leaf nodes.
+        /// Returns a snapshot of all currently resident unpinned leaf nodes across all tenant shards.
         pub fn evictable_leaves(&self) -> Vec<RadixNode> {
-            self.read_tree().evictable_leaves()
+            let mut all = Vec::new();
+            for shard in &self.shards {
+                let tree = shard
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                all.extend(tree.evictable_leaves());
+            }
+            all
+        }
+
+        /// Returns a snapshot of currently resident unpinned leaf nodes for `tenant_id`.
+        pub fn evictable_leaves_for_tenant(&self, tenant_id: u64) -> Vec<RadixNode> {
+            self.read_shard(tenant_id)
+                .evictable_leaves_for_tenant(tenant_id)
         }
 
         /// Evicts a single unpinned leaf node from both [`RadixPrefixTree`] and [`PrefixKvCache`].
@@ -668,21 +791,37 @@ mod radix_std {
             prefix_hash: u64,
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
         ) -> Option<RadixNode> {
-            let mut tree = self.write_tree();
+            let mut tree = self.write_shard(tenant_id);
             let evicted = tree.evict_leaf(tenant_id, prefix_hash)?;
             let _ = self.kv.remove(&evicted.key, handle);
             Some(evicted)
         }
 
-        /// Evicts up to `max_evict` unpinned leaves from both [`RadixPrefixTree`] and
-        /// [`PrefixKvCache`].
+        /// Evicts up to `max_evict` unpinned leaves across tenant shards from both
+        /// [`RadixPrefixTree`] and [`PrefixKvCache`].
         pub fn evict_unpinned_leaves(
             &self,
             max_evict: usize,
             handle: &KvTlsHandle<TLS_CAP, MAX_THREADS>,
         ) -> Vec<RadixNode> {
-            let mut tree = self.write_tree();
-            Self::evict_unpinned_leaves_locked(&mut tree, &self.kv, max_evict, handle)
+            let mut evicted = Vec::new();
+            if max_evict == 0 {
+                return evicted;
+            }
+            let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (RADIX_SHARDS - 1);
+            for offset in 0..RADIX_SHARDS {
+                let rem = max_evict.saturating_sub(evicted.len());
+                if rem == 0 {
+                    break;
+                }
+                let sidx = (start + offset) & (RADIX_SHARDS - 1);
+                let mut tree = self.shards[sidx]
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let part = Self::evict_unpinned_leaves_locked(&mut tree, &self.kv, rem, handle);
+                evicted.extend(part);
+            }
+            evicted
         }
 
         /// Inserts a [`KvPhase::Decode`] block into the backing [`PrefixKvCache`].
@@ -734,12 +873,21 @@ mod radix_std {
 
         /// Returns a copy of the tracked [`RadixNode`] for `(tenant_id, prefix_hash)`, if any.
         pub fn node(&self, tenant_id: u64, prefix_hash: u64) -> Option<RadixNode> {
-            self.read_tree().node(tenant_id, prefix_hash).copied()
+            self.read_shard(tenant_id)
+                .node(tenant_id, prefix_hash)
+                .copied()
         }
 
-        /// Number of currently resident prefix nodes tracked by [`RadixPrefixTree`].
+        /// Number of currently resident prefix nodes tracked across all tenant shards.
         pub fn resident_len(&self) -> usize {
-            self.read_tree().resident_len()
+            self.shards
+                .iter()
+                .map(|s| {
+                    s.read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .resident_len()
+                })
+                .sum()
         }
 
         /// Total active branch pin count across all resident nodes.
@@ -762,10 +910,14 @@ mod radix_std {
             self.kv.reclaim()
         }
 
-        /// Clears both [`RadixPrefixTree`] and [`PrefixKvCache`].
+        /// Clears all tenant-sharded [`RadixPrefixTree`] instances and [`PrefixKvCache`].
         pub fn clear(&self) {
-            let mut tree = self.write_tree();
-            tree.clear();
+            for shard in &self.shards {
+                let mut tree = shard
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                tree.clear();
+            }
             self.active_pins.store(0, Ordering::Relaxed);
             self.kv.clear();
         }

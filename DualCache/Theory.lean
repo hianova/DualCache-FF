@@ -656,4 +656,273 @@ theorem selectVictim_belady_optimal (metas : List SlotState) (hand incomingPrio 
             rw [hqd]; exact maxDistPick_ge_init u0 us
           · exact maxDistPick_ge_mem u0 us (wq, q) hrest
 
+/-! ## v6 Extensions: SIEVE Default, 2nd-Hit TLS Promotion, Pre-Check Rejection, & SWAR Tag Lanes -/
+
+/-- Standard v6 SIEVE admission control (`priority = 1`, `initial_visited = false`). -/
+def standardControl (tag : Nat) : SlotState :=
+  { tag := tag, visited := false, prio := 1, pin := 0, dist := 0 }
+
+theorem standardControl_unvisited (tag : Nat) :
+    (standardControl tag).visited = false := rfl
+
+/-- Global-hit transition returning `(promoteTls, nextMeta)`:
+    only promotes into L1 TLS when `wasVisited = true` (2nd-hit TLS promotion). -/
+def onGlobalHit (m : Nat) : Bool × Nat :=
+  (visitedOf m, markVisited m)
+
+theorem onGlobalHit_first_access_sets_visited_no_tls (m : Nat) (h : visitedOf m = false) :
+    (onGlobalHit m).1 = false ∧ visitedOf (onGlobalHit m).2 = true := by
+  unfold onGlobalHit markVisited visitedOf at *
+  have hmod0 : (m / 65536) % 2 = 0 := by
+    have : (m / 65536) % 2 < 2 := Nat.mod_lt _ (by decide)
+    simp at h
+    omega
+  have hdiv : (m + 65536) / 65536 = m / 65536 + 1 := Nat.add_div_right m (by decide)
+  simp only [h, Bool.false_eq_true, ↓reduceIte, hdiv, true_and]
+  simp
+  omega
+
+theorem onGlobalHit_second_access_promotes_tls_silent (m : Nat) (h : visitedOf m = true) :
+    onGlobalHit m = (true, m) := by
+  simp [onGlobalHit, markVisited, h]
+
+theorem onGlobalHit_preserves_pin_and_prio (m : Nat) :
+    pinOf (onGlobalHit m).2 = pinOf m ∧ prioOf (onGlobalHit m).2 = prioOf m :=
+  ⟨markVisited_preserves_pin m, markVisited_preserves_prio m⟩
+
+/-- Pre-check rejection safety: when `strictPriority = true` and every unpinned way
+    strictly exceeds `incomingPrio`, `selectVictim` returns `none` (0 alloc / 0 retire). -/
+theorem selectVictim_strict_priority_rejected (metas : List SlotState) (hand incomingPrio : Nat)
+    (hrej : ∀ s ∈ metas, s.pin = 0 → incomingPrio < s.prio) :
+    selectVictim metas hand incomingPrio true = none := by
+  cases h : selectVictim metas hand incomingPrio true with
+  | none => rfl
+  | some dec =>
+      rcases selectVictim_invariants metas hand incomingPrio true dec h with
+        ⟨s, hms, _, _, hpin, _, hguard⟩
+      have hmem : s ∈ metas := List.mem_of_getElem? hms
+      have hlt := hrej s hmem hpin
+      have hle := hguard rfl
+      omega
+
+private theorem clockFindUnvisited_of_exists (cleared : Nat) (xs : List (Nat × SlotState))
+    (hex : ∃ p ∈ xs, p.2.visited = false) :
+    ∃ res, clockFindUnvisited cleared xs = some res := by
+  induction xs generalizing cleared with
+  | nil =>
+      rcases hex with ⟨_, hmem, _⟩
+      simp at hmem
+  | cons hd tl ih =>
+      rcases hd with ⟨w0, s0⟩
+      dsimp [clockFindUnvisited]
+      by_cases hv : s0.visited
+      · simp only [hv, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        rcases hex with ⟨p, hp, hpv⟩
+        simp only [List.mem_cons] at hp
+        rcases hp with rfl | htl
+        · simp [hv] at hpv
+        · exact ih (cleared + 1) ⟨p, htl, hpv⟩
+      · have hf : s0.visited = false := Bool.eq_false_iff.mpr hv
+        simp only [hf, Bool.not_false, ↓reduceIte]
+        exact ⟨(w0, s0, cleared), rfl⟩
+
+/-- Under SIEVE (`dist = 0`), whenever an unvisited min-priority unpinned slot exists,
+    `selectVictim` always evicts an unvisited slot rather than a visited slot. -/
+theorem selectVictim_sieve_prefers_unvisited (metas : List SlotState) (hand incomingPrio : Nat)
+    (strict : Bool) (dec : VictimDecision)
+    (hsel : selectVictim metas hand incomingPrio strict = some dec)
+    (hno_dist : ∀ s ∈ metas, s.dist = 0)
+    (hunvis : ∃ s ∈ metas, s.pin = 0 ∧ s.visited = false ∧ (∀ q ∈ metas, q.pin = 0 → s.prio ≤ q.prio)) :
+    ∃ v, metas[dec.way]? = some v ∧ v.visited = false ∧ v.pin = 0 := by
+  rcases hunvis with ⟨su, hsu_mem, hsu_pin, hsu_unvis, hsu_min⟩
+  unfold selectVictim at hsel
+  dsimp only at hsel
+  split at hsel
+  · simp at hsel
+  · split at hsel
+    · simp at hsel
+    · rename_i u0 us hunp
+      split at hsel
+      · simp at hsel
+      · split at hsel
+        · simp at hsel
+        · rename_i c0 cs hc
+          simp only [Option.some.injEq] at hsel
+          have hno_any_dist : (c0 :: cs).any (fun p => p.2.dist > 0) = false := by
+            rw [Bool.eq_false_iff]
+            intro hany
+            rcases List.any_eq_true.mp hany with ⟨p, hp_mem, hp_dist⟩
+            have hp_f := List.mem_filter.mp (hc ▸ hp_mem)
+            have hp_u := List.mem_filter.mp (hunp ▸ hp_f.1)
+            have hp_orig := indexedSlots_mem metas p.1 p.2 (rotateList_mem _ _ _ hp_u.1)
+            have h0 := hno_dist p.2 (List.mem_of_getElem? hp_orig.2)
+            simp at hp_dist
+            omega
+          rcases List.getElem_of_mem hsu_mem with ⟨iu, hiu, rfl⟩
+          have hiu_ord := mem_rotateList _ (hand % metas.length) _ (mem_indexedSlots_of_getElem metas iu hiu)
+          have hiu_unp : (iu, metas[iu]) ∈ u0 :: us := by
+            rw [← hunp]
+            exact List.mem_filter.mpr ⟨hiu_ord, by simpa using hsu_pin⟩
+          have hsu_mp : metas[iu].prio = minPrioAux u0.2.prio us := by
+            have hle1 : minPrioAux u0.2.prio us ≤ metas[iu].prio := by
+              rcases List.mem_cons.mp hiu_unp with h0 | hrest
+              · rw [← h0]; exact minPrioAux_le_init _ _
+              · exact minPrioAux_le_mem _ _ _ hrest
+            rcases minPrioAux_attained u0 us with ⟨m, hm_in, hm_prio⟩
+            have hm_u := List.mem_filter.mp (hunp ▸ hm_in)
+            have hm_orig := indexedSlots_mem metas m.1 m.2 (rotateList_mem _ _ _ hm_u.1)
+            have hm_pin : m.2.pin = 0 := by simpa using hm_u.2
+            have hle2 := hsu_min m.2 (List.mem_of_getElem? hm_orig.2) hm_pin
+            omega
+          have hiu_cands : (iu, metas[iu]) ∈ c0 :: cs := by
+            rw [← hc]
+            exact List.mem_filter.mpr ⟨hiu_unp, by simpa using hsu_mp⟩
+          rcases clockFindUnvisited_of_exists 0 (c0 :: cs) ⟨(iu, metas[iu]), hiu_cands, hsu_unvis⟩ with
+            ⟨⟨w, sv, c⟩, hclk⟩
+          have hspec := clockFindUnvisited_spec 0 (c0 :: cs) w sv c hclk
+          have hway : dec.way = w := by
+            rw [← hsel]
+            unfold selectFromCandidates
+            simp [hno_any_dist, hclk]
+          have hsv_f := List.mem_filter.mp (hc ▸ hspec.1)
+          have hsv_u := List.mem_filter.mp (hunp ▸ hsv_f.1)
+          have hsv_orig := indexedSlots_mem metas w sv (rotateList_mem _ _ _ hsv_u.1)
+          have hsv_pin : sv.pin = 0 := by simpa using hsv_u.2
+          exact ⟨sv, by rw [hway]; exact hsv_orig.2, hspec.2.1, hsv_pin⟩
+
+/-- Non-zero SWAR tag clamping (`>= 1` so empty `0` lanes never collide). -/
+def swarTag (hash shift bound : Nat) : Nat :=
+  max 1 ((hash / shift) % bound)
+
+theorem swarTag_bounds (hash shift bound : Nat) (hb : bound ≥ 2) :
+    1 ≤ swarTag hash shift bound ∧ swarTag hash shift bound < bound := by
+  unfold swarTag
+  have hlt : (hash / shift) % bound < bound := Nat.mod_lt _ (by omega)
+  omega
+
+theorem swarTag_nonzero (hash shift bound : Nat) :
+    swarTag hash shift bound ≠ 0 := by
+  unfold swarTag
+  omega
+
+/-- Extract `width`-bit SWAR lane `way` from packed 64-bit word `word`. -/
+def swarLaneGet (word width way : Nat) : Nat :=
+  (word / (2 ^ (width * way))) % (2 ^ width)
+
+/-- Update `width`-bit SWAR lane `way` in `word` to `val` without disturbing other lanes. -/
+def swarLaneSet (word width way val : Nat) : Nat :=
+  let base := 2 ^ (width * way)
+  let span := 2 ^ width
+  (word % base) + (val % span) * base + (word / (base * span)) * (base * span)
+
+private theorem pow2_pos (k : Nat) : 0 < 2 ^ k :=
+  Nat.pow_pos (by decide)
+
+theorem swarLaneGet_set_self (word width way val : Nat) (hval : val < 2 ^ width) :
+    swarLaneGet (swarLaneSet word width way val) width way = val := by
+  unfold swarLaneGet swarLaneSet
+  dsimp only
+  let base := 2 ^ (width * way)
+  let span := 2 ^ width
+  have hbase : 0 < base := pow2_pos (width * way)
+  have hspan : 0 < span := pow2_pos width
+  have hmod_val : val % span = val := Nat.mod_eq_of_lt hval
+  have hmod_base : word % base < base := Nat.mod_lt _ hbase
+  have hrew : word % base + (val % span) * base + word / (base * span) * (base * span)
+      = word % base + (val + (word / (base * span)) * span) * base := by
+    have hmul : word / (base * span) * (base * span) = (word / (base * span) * span) * base := by
+      ac_rfl
+    rw [hmod_val, hmul, Nat.add_assoc, ← Nat.add_mul]
+  change (word % base + val % span * base + word / (base * span) * (base * span)) / base % span = val
+  rw [hrew, div_add_mul_lt _ _ base hbase hmod_base]
+  exact mod_add_mul_lt val _ span hval
+
+theorem swarLaneSet_preserves_other (word width w1 w2 val : Nat) (hne : w1 ≠ w2) :
+    swarLaneGet (swarLaneSet word width w1 val) width w2 = swarLaneGet word width w2 := by
+  unfold swarLaneGet swarLaneSet
+  dsimp only
+  let span := 2 ^ width
+  have hspan : 0 < span := pow2_pos width
+  have hmod_val : val % span < span := Nat.mod_lt _ hspan
+  change (word % 2 ^ (width * w1) + val % span * 2 ^ (width * w1) +
+        word / (2 ^ (width * w1) * span) * (2 ^ (width * w1) * span)) /
+      2 ^ (width * w2) % span = word / 2 ^ (width * w2) % span
+  rcases Nat.lt_trichotomy w1 w2 with hlt | heq | hgt
+  · have hexp : width * w2 = width * w1 + width + width * (w2 - w1 - 1) := by
+      have hk : w2 = w1 + 1 + (w2 - w1 - 1) := by omega
+      calc
+        width * w2 = width * (w1 + 1 + (w2 - w1 - 1)) := congrArg (width * ·) hk
+        _ = width * w1 + width + width * (w2 - w1 - 1) := by
+          rw [Nat.mul_add, Nat.mul_add, Nat.mul_one]
+    have hpow1 : 2 ^ (width * w2) = 2 ^ (width * w1) * span * 2 ^ (width * (w2 - w1 - 1)) := by
+      rw [hexp, Nat.pow_add, Nat.pow_add]
+    let base1 := 2 ^ (width * w1)
+    let rest := 2 ^ (width * (w2 - w1 - 1))
+    have hbase1 : 0 < base1 := pow2_pos (width * w1)
+    have hlow : word % base1 + (val % span) * base1 < base1 * span := by
+      have hm : word % base1 < base1 := Nat.mod_lt _ hbase1
+      have hmul : (val % span + 1) * base1 ≤ span * base1 := Nat.mul_le_mul_right base1 hmod_val
+      calc
+        word % base1 + (val % span) * base1 < base1 + (val % span) * base1 := Nat.add_lt_add_right hm _
+        _ = (val % span + 1) * base1 := by rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+        _ ≤ span * base1 := hmul
+        _ = base1 * span := Nat.mul_comm span base1
+    have hdiv_eq : (word % base1 + (val % span) * base1 + word / (base1 * span) * (base1 * span)) /
+        (base1 * span * rest) = word / (base1 * span * rest) := by
+      change (word % base1 + (val % span) * base1 + word / (base1 * span) * (base1 * span)) /
+          (base1 * span * rest) = word / (base1 * span * rest)
+      rw [← Nat.div_div_eq_div_mul (word % base1 + val % span * base1 + word / (base1 * span) * (base1 * span)) (base1 * span) rest]
+      rw [← Nat.div_div_eq_div_mul word (base1 * span) rest]
+      rw [div_add_mul_lt _ _ (base1 * span) (Nat.mul_pos hbase1 hspan) hlow]
+    rw [hpow1, hdiv_eq]
+  · exact absurd heq hne
+  · have hexp : width * w1 = width * w2 + width + width * (w1 - w2 - 1) := by
+      have hk : w1 = w2 + 1 + (w1 - w2 - 1) := by omega
+      calc
+        width * w1 = width * (w2 + 1 + (w1 - w2 - 1)) := congrArg (width * ·) hk
+        _ = width * w2 + width + width * (w1 - w2 - 1) := by
+          rw [Nat.mul_add, Nat.mul_add, Nat.mul_one]
+    have hpow2 : 2 ^ (width * w1) = 2 ^ (width * w2) * span * 2 ^ (width * (w1 - w2 - 1)) := by
+      rw [hexp, Nat.pow_add, Nat.pow_add]
+    let base2 := 2 ^ (width * w2)
+    let rest := 2 ^ (width * (w1 - w2 - 1))
+    let base1 := base2 * span * rest
+    have hbase2 : 0 < base2 := pow2_pos (width * w2)
+    rw [hpow2]
+    change (word % base1 + val % span * base1 + word / (base1 * span) * (base1 * span)) / base2 % span =
+        word / base2 % span
+    have htail_mul : (val % span) * base1 + word / (base1 * span) * (base1 * span)
+        = ((val % span) * rest + word / (base1 * span) * (rest * span)) * (base2 * span) := by
+      have h1 : (val % span) * base1 = (val % span) * rest * (base2 * span) := by
+        dsimp [base1]; ac_rfl
+      have h2 : word / (base1 * span) * (base1 * span)
+          = word / (base1 * span) * (rest * span) * (base2 * span) := by
+        dsimp [base1]; ac_rfl
+      rw [h1, h2, ← Nat.add_mul]
+    have hfull_eq : word % base1 + (val % span) * base1 + word / (base1 * span) * (base1 * span)
+        = word % base1 + ((val % span) * rest + word / (base1 * span) * (rest * span)) * (base2 * span) := by
+      rw [Nat.add_assoc, htail_mul]
+    rw [hfull_eq]
+    have hmod_mod : (word % base1) / base2 % span = (word / base2) % span := by
+      have hdecomp : word = word % base1 + (word / base1) * base1 :=
+        (Nat.mod_add_div' word base1).symm
+      have hq : word / base1 * base1 = (word / base1 * (span * rest)) * base2 := by
+        dsimp [base1]; ac_rfl
+      have hdiv_w : word / base2 = (word % base1) / base2 + (word / base1 * rest) * span := by
+        have hstep : word = word % base1 + (word / base1 * (span * rest)) * base2 := by
+          rw [← hq]; exact hdecomp
+        have hd := congrArg (· / base2) hstep
+        rw [Nat.add_mul_div_right _ _ hbase2] at hd
+        rw [hd]
+        have hsr : word / base1 * (span * rest) = word / base1 * rest * span := by ac_rfl
+        rw [hsr]
+      rw [hdiv_w, Nat.add_mul_mod_self_right]
+    have hdiv_add : (word % base1 + ((val % span) * rest + word / (base1 * span) * (rest * span)) * (base2 * span)) / base2
+        = (word % base1) / base2 + ((val % span) * rest + word / (base1 * span) * (rest * span)) * span := by
+      have hm_assoc : ((val % span) * rest + word / (base1 * span) * (rest * span)) * (base2 * span)
+          = (((val % span) * rest + word / (base1 * span) * (rest * span)) * span) * base2 := by
+        ac_rfl
+      rw [hm_assoc, Nat.add_mul_div_right _ _ hbase2]
+    rw [hdiv_add, Nat.add_mul_mod_self_right, hmod_mod]
+
 end DualCache.Theory

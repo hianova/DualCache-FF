@@ -76,18 +76,24 @@ mod ff_alloc {
     use alloc::sync::Arc;
     use core::hash::Hash;
     use core::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(feature = "daemon")]
+    use core::sync::atomic::AtomicU64;
 
     #[cfg(feature = "daemon")]
     use std::sync::Mutex;
+    #[cfg(feature = "daemon")]
+    use std::thread::Thread;
 
-    use no_std_tool::{LocalBatch, QsbrDomain};
+    #[cfg(feature = "daemon")]
+    use no_std_tool::{SlotHandle, TaggedSlab};
+    use no_std_tool::{LocalSlabPool, QsbrDomain};
 
     use crate::core::config::{
         DEFAULT_MAX_THREADS, DEFAULT_SETS, DEFAULT_TLS_CAP, DEFAULT_TOTAL_CAP, DEFAULT_WAYS,
         EntryControl,
     };
     use crate::core::engine::{CacheStatsSnapshot, DualCacheCore};
-    use crate::tls::{HandleHooks, SharedStats, TlsHandle};
+    use crate::tls::{HandleHooks, SharedStats, TlsHandle, TlsInner};
 
     #[cfg(feature = "daemon")]
     use crate::daemon::CacheDaemon;
@@ -116,8 +122,8 @@ mod ff_alloc {
         K: Clone + Eq + Hash + Send + Sync + 'static,
         V: Clone + Send + Sync + 'static,
     {
-        fn drain_batch(&self, batch: &mut LocalBatch<16>) {
-            self.core.slab().drain_batch(batch);
+        fn drain_pool_on_drop(&self, pool: &mut LocalSlabPool<256, 256>) {
+            self.core.slab().drain_pool_on_drop(pool);
         }
 
         fn domain(&self) -> &QsbrDomain<MAX_THREADS> {
@@ -146,6 +152,12 @@ mod ff_alloc {
         daemon_active: AtomicBool,
         #[cfg(feature = "daemon")]
         daemon_pending: Arc<AtomicBool>,
+        #[cfg(feature = "daemon")]
+        daemon_wakeups: Arc<AtomicU64>,
+        #[cfg(feature = "daemon")]
+        daemon_thread_slab: TaggedSlab<Thread, 32>,
+        #[cfg(feature = "daemon")]
+        daemon_thread_handle: AtomicU64,
     }
 
     impl<
@@ -181,11 +193,11 @@ mod ff_alloc {
     {
         /// Creates a new `DualCacheFF` with inline periodic QSBR reclamation on write paths.
         pub fn new() -> Self {
+            let core = DualCacheCore::new();
+            let domain = Arc::new(QsbrDomain::new());
+            let _ = core.slab().bind_domain(&domain);
             Self {
-                anchor: Arc::new(CacheAnchor {
-                    core: DualCacheCore::new(),
-                    domain: Arc::new(QsbrDomain::new()),
-                }),
+                anchor: Arc::new(CacheAnchor { core, domain }),
                 stats: Arc::new(SharedStats::new()),
                 reclaim_lock: AtomicBool::new(false),
                 #[cfg(feature = "daemon")]
@@ -194,6 +206,12 @@ mod ff_alloc {
                 daemon_active: AtomicBool::new(false),
                 #[cfg(feature = "daemon")]
                 daemon_pending: Arc::new(AtomicBool::new(false)),
+                #[cfg(feature = "daemon")]
+                daemon_wakeups: Arc::new(AtomicU64::new(0)),
+                #[cfg(feature = "daemon")]
+                daemon_thread_slab: TaggedSlab::new(),
+                #[cfg(feature = "daemon")]
+                daemon_thread_handle: AtomicU64::new(SlotHandle::EMPTY_RAW),
             }
         }
 
@@ -216,11 +234,22 @@ mod ff_alloc {
                 return;
             }
             self.daemon_pending.store(false, Ordering::Release);
+            let _ = self
+                .daemon_thread_slab
+                .reclaim_scan(&self.anchor.domain, 0, 32);
             let anchor = Arc::clone(&self.anchor);
-            let daemon = CacheDaemon::spawn(Arc::clone(&self.daemon_pending), move || {
-                let _ = anchor.domain.advance_epoch();
-                let _ = anchor.core.reclaim_step(&anchor.domain, 512);
-            });
+            let daemon = CacheDaemon::spawn_with_wakeups(
+                Arc::clone(&self.daemon_pending),
+                Arc::clone(&self.daemon_wakeups),
+                move || {
+                    let _ = anchor.domain.advance_epoch();
+                    let _ = anchor.core.reclaim_step(&anchor.domain, 512);
+                },
+            );
+            if let Some(sh) = self.daemon_thread_slab.alloc(daemon.thread().clone()) {
+                self.daemon_thread_handle
+                    .store(sh.to_u64(), Ordering::Release);
+            }
             *guard = Some(daemon);
             self.daemon_active.store(true, Ordering::Release);
         }
@@ -228,17 +257,19 @@ mod ff_alloc {
         /// Number of event wakeups executed by the background daemon (0 when idle).
         #[cfg(feature = "daemon")]
         pub fn daemon_wakeups(&self) -> u64 {
-            self.daemon
-                .try_lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|d| d.wakeups()))
-                .unwrap_or(0)
+            self.daemon_wakeups.load(Ordering::Acquire)
         }
 
         /// Stops and joins the background daemon thread cleanly.
         #[cfg(feature = "daemon")]
         pub fn stop_daemon(&self) {
             self.daemon_active.store(false, Ordering::Release);
+            let old = self
+                .daemon_thread_handle
+                .swap(SlotHandle::EMPTY_RAW, Ordering::AcqRel);
+            if let Some(sh) = SlotHandle::from_u64(old) {
+                let _ = self.daemon_thread_slab.retire(sh, &self.anchor.domain);
+            }
             let mut guard = match self.daemon.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -246,6 +277,9 @@ mod ff_alloc {
             if let Some(mut d) = guard.take() {
                 d.stop();
             }
+            let _ = self
+                .daemon_thread_slab
+                .reclaim_scan(&self.anchor.domain, 0, 32);
         }
 
         /// Registers the calling thread with the cache's QSBR domain and returns its [`TlsHandle`].
@@ -279,21 +313,89 @@ mod ff_alloc {
             state.cache.sync_epoch(inv_epoch);
 
             if let Some(val) = state.cache.get_verified(hash, key, set_ver) {
-                shard.tls_hits.fetch_add(1, Ordering::Relaxed);
+                state.tls_hits += 1;
+                state.maybe_flush_counters(shard);
                 return Some(val);
             }
 
             let state_ref = &mut *state;
-            if let Some((val, ver)) = self
-                .anchor
-                .core
-                .get_global(hash, key, &mut state_ref.participant)
-            {
-                shard.global_hits.fetch_add(1, Ordering::Relaxed);
-                state_ref.cache.put(hash, ver, key.clone(), val.clone());
+            let res = self.anchor.core.get_global_with(
+                hash,
+                key,
+                &mut state_ref.participant,
+                Some(set_ver),
+                |v, was_visited| {
+                    let cloned = v.clone();
+                    let tls_val = if was_visited {
+                        Some(cloned.clone())
+                    } else {
+                        None
+                    };
+                    (cloned, tls_val)
+                },
+            );
+            if let Some(((val, tls_val), ver, _)) = res {
+                state_ref.global_hits += 1;
+                if let Some(tv) = tls_val {
+                    state_ref.cache.put(hash, ver, key.clone(), tv);
+                }
+                state_ref.maybe_flush_counters(shard);
                 Some(val)
             } else {
-                shard.misses.fetch_add(1, Ordering::Relaxed);
+                state_ref.misses += 1;
+                state_ref.maybe_flush_counters(shard);
+                None
+            }
+        }
+
+        /// Zero-clone exact per-set version-validated lookup invoking `f(&value)` in-place.
+        #[inline]
+        pub fn get_with<F, R>(
+            &self,
+            key: &K,
+            handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>,
+            f: F,
+        ) -> Option<R>
+        where
+            F: FnOnce(&V) -> R,
+        {
+            let hash = self.anchor.core.hash_key(key);
+            let inv_epoch = self.anchor.core.invalidate_epoch();
+            let set_ver = self.anchor.core.set_version(hash);
+            let shard = self.stats.shard(handle.shard_idx);
+            let mut state = handle.inner.borrow_mut();
+            state.op_count = state.op_count.wrapping_add(1);
+            state.cache.sync_epoch(inv_epoch);
+
+            if let Some(val_ref) = state.cache.get_verified_ref(hash, key, set_ver) {
+                let out = f(val_ref);
+                state.tls_hits += 1;
+                state.maybe_flush_counters(shard);
+                return Some(out);
+            }
+
+            let state_ref = &mut *state;
+            let res = self.anchor.core.get_global_with(
+                hash,
+                key,
+                &mut state_ref.participant,
+                Some(set_ver),
+                |v, was_visited| {
+                    let out = f(v);
+                    let tls_val = if was_visited { Some(v.clone()) } else { None };
+                    (out, tls_val)
+                },
+            );
+            if let Some(((out, tls_val), ver, _)) = res {
+                state_ref.global_hits += 1;
+                if let Some(tv) = tls_val {
+                    state_ref.cache.put(hash, ver, key.clone(), tv);
+                }
+                state_ref.maybe_flush_counters(shard);
+                Some(out)
+            } else {
+                state_ref.misses += 1;
+                state_ref.maybe_flush_counters(shard);
                 None
             }
         }
@@ -314,21 +416,37 @@ mod ff_alloc {
             state.cache.sync_epoch(inv_epoch);
 
             if let Some(val) = state.cache.get_snapshot(hash, key) {
-                shard.tls_hits.fetch_add(1, Ordering::Relaxed);
+                state.tls_hits += 1;
+                state.maybe_flush_counters(shard);
                 return Some(val);
             }
 
             let state_ref = &mut *state;
-            if let Some((val, ver)) = self
-                .anchor
-                .core
-                .get_global(hash, key, &mut state_ref.participant)
-            {
-                shard.global_hits.fetch_add(1, Ordering::Relaxed);
-                state_ref.cache.put(hash, ver, key.clone(), val.clone());
+            let res = self.anchor.core.get_global_with(
+                hash,
+                key,
+                &mut state_ref.participant,
+                None,
+                |v, was_visited| {
+                    let cloned = v.clone();
+                    let tls_val = if was_visited {
+                        Some(cloned.clone())
+                    } else {
+                        None
+                    };
+                    (cloned, tls_val)
+                },
+            );
+            if let Some(((val, tls_val), ver, _)) = res {
+                state_ref.global_hits += 1;
+                if let Some(tv) = tls_val {
+                    state_ref.cache.put(hash, ver, key.clone(), tv);
+                }
+                state_ref.maybe_flush_counters(shard);
                 Some(val)
             } else {
-                shard.misses.fetch_add(1, Ordering::Relaxed);
+                state_ref.misses += 1;
+                state_ref.maybe_flush_counters(shard);
                 None
             }
         }
@@ -350,10 +468,12 @@ mod ff_alloc {
                 .core
                 .get_global(hash, key, &mut state_ref.participant)
             {
-                shard.global_hits.fetch_add(1, Ordering::Relaxed);
+                state_ref.global_hits += 1;
+                state_ref.maybe_flush_counters(shard);
                 Some(val)
             } else {
-                shard.misses.fetch_add(1, Ordering::Relaxed);
+                state_ref.misses += 1;
+                state_ref.maybe_flush_counters(shard);
                 None
             }
         }
@@ -376,24 +496,35 @@ mod ff_alloc {
         }
 
         #[inline]
-        fn maybe_reclaim_on_write(&self, op_count: u64) {
-            if (op_count & 63) != 0 {
+        fn maybe_reclaim_on_write(&self, state_ref: &mut TlsInner<K, V, TLS_CAP, MAX_THREADS>) {
+            let headroom = TOTAL_CAP.saturating_sub(SETS * WAYS);
+            let mask = if headroom < 4096 { 7 } else { 63 };
+            if (state_ref.op_count & mask) != 0 {
                 return;
             }
+            let _ = self.anchor.domain.advance_epoch();
+            let drained = self
+                .anchor
+                .core
+                .slab()
+                .drain_retired_pooled(&self.anchor.domain, &mut state_ref.pool);
+            state_ref.engine_ops.reclaimed += drained as u64;
             #[cfg(feature = "daemon")]
-            if self.daemon_active.load(Ordering::Acquire) {
-                if !self.daemon_pending.swap(true, Ordering::AcqRel)
-                    && let Ok(guard) = self.daemon.try_lock()
-                    && let Some(ref d) = *guard
-                {
-                    d.unpark();
+            if self.daemon_active.load(Ordering::Acquire)
+                && ((state_ref.op_count & 255) == 0 || state_ref.pool.retired_len() >= 192)
+                && !self.daemon_pending.swap(true, Ordering::AcqRel)
+            {
+                let raw = self.daemon_thread_handle.load(Ordering::Acquire);
+                if let Some(sh) = SlotHandle::from_u64(raw) {
+                    let guard = state_ref.participant.pin();
+                    if let Some(th) = self.daemon_thread_slab.get(sh, &guard) {
+                        th.unpark();
+                    }
                 }
-                return;
             }
-            let _ = self.reclaim_step(256);
         }
 
-        /// Inserts or updates `(key, value)` with standard zero-heuristic CLOCK/SIEVE control.
+        /// Inserts or updates `(key, value)` with standard zero-heuristic SIEVE/CLOCK control.
         #[inline]
         pub fn insert(&self, key: K, value: V, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) {
             let _ = self.insert_with_control(key, value, EntryControl::standard(), handle);
@@ -410,30 +541,48 @@ mod ff_alloc {
         ) -> bool {
             let hash = self.anchor.core.hash_key(&key);
             let inv_epoch = self.anchor.core.invalidate_epoch();
-            let (inserted, op_count) = {
-                let mut state = handle.inner.borrow_mut();
-                state.op_count = state.op_count.wrapping_add(1);
-                state.cache.sync_epoch(inv_epoch);
-                let state_ref = &mut *state;
-                let ok = self.anchor.core.put_with_control(
+            let shard = self.stats.shard(handle.shard_idx);
+            let populate_tls = control.initial_visited && !control.strict_priority;
+            let mut state = handle.inner.borrow_mut();
+            state.op_count = state.op_count.wrapping_add(1);
+            state.cache.sync_epoch(inv_epoch);
+            let state_ref = &mut *state;
+            let ok = if populate_tls {
+                let ok = self.anchor.core.put_with_control_pooled(
                     hash,
                     key.clone(),
                     value.clone(),
                     control,
                     &self.anchor.domain,
                     &mut state_ref.participant,
-                    Some(&mut state_ref.batch),
+                    &mut state_ref.pool,
+                    &mut state_ref.engine_ops,
                 );
-                if ok && !control.strict_priority {
+                if ok {
                     let set_ver = self.anchor.core.set_version(hash);
                     state_ref.cache.put(hash, set_ver, key, value);
                 } else {
                     state_ref.cache.remove(hash, &key);
                 }
-                (ok, state_ref.op_count)
+                ok
+            } else {
+                state_ref.cache.remove(hash, &key);
+                self.anchor.core.put_with_control_pooled(
+                    hash,
+                    key,
+                    value,
+                    control,
+                    &self.anchor.domain,
+                    &mut state_ref.participant,
+                    &mut state_ref.pool,
+                    &mut state_ref.engine_ops,
+                )
             };
-            self.maybe_reclaim_on_write(op_count);
-            inserted
+            if ok {
+                self.maybe_reclaim_on_write(state_ref);
+            }
+            state_ref.maybe_flush_counters(shard);
+            ok
         }
 
         /// Explicitly inserts and pins `(key, value)` as non-evictable at `priority`.
@@ -478,13 +627,21 @@ mod ff_alloc {
         /// Removes `key` globally and invalidates all threads' L1 caches in O(1).
         pub fn remove(&self, key: &K, handle: &TlsHandle<K, V, TLS_CAP, MAX_THREADS>) -> bool {
             let hash = self.anchor.core.hash_key(key);
+            let shard = self.stats.shard(handle.shard_idx);
             let mut state = handle.inner.borrow_mut();
             state.op_count = state.op_count.wrapping_add(1);
             let state_ref = &mut *state;
             state_ref.cache.remove(hash, key);
-            self.anchor
-                .core
-                .remove(hash, key, &self.anchor.domain, &mut state_ref.participant)
+            let removed = self.anchor.core.remove_pooled(
+                hash,
+                key,
+                &self.anchor.domain,
+                &mut state_ref.participant,
+                &mut state_ref.pool,
+                &mut state_ref.engine_ops,
+            );
+            state_ref.maybe_flush_counters(shard);
+            removed
         }
 
         /// Atomically reads and updates an existing key via linearizable lock-free CAS.
@@ -499,28 +656,28 @@ mod ff_alloc {
         {
             let hash = self.anchor.core.hash_key(key);
             let inv_epoch = self.anchor.core.invalidate_epoch();
-            let (updated, op_count) = {
-                let mut state = handle.inner.borrow_mut();
-                state.op_count = state.op_count.wrapping_add(1);
-                state.cache.sync_epoch(inv_epoch);
-                let state_ref = &mut *state;
-                let updated = self.anchor.core.fetch_update(
-                    hash,
-                    key,
-                    &self.anchor.domain,
-                    &mut state_ref.participant,
-                    Some(&mut state_ref.batch),
-                    f,
-                );
-                if let Some(ref v) = updated {
-                    let set_ver = self.anchor.core.set_version(hash);
-                    state_ref.cache.put(hash, set_ver, key.clone(), v.clone());
-                } else {
-                    state_ref.cache.remove(hash, key);
-                }
-                (updated, state_ref.op_count)
-            };
-            self.maybe_reclaim_on_write(op_count);
+            let shard = self.stats.shard(handle.shard_idx);
+            let mut state = handle.inner.borrow_mut();
+            state.op_count = state.op_count.wrapping_add(1);
+            state.cache.sync_epoch(inv_epoch);
+            let state_ref = &mut *state;
+            let updated = self.anchor.core.fetch_update_pooled(
+                hash,
+                key,
+                &self.anchor.domain,
+                &mut state_ref.participant,
+                &mut state_ref.pool,
+                &mut state_ref.engine_ops,
+                f,
+            );
+            if let Some(ref v) = updated {
+                let set_ver = self.anchor.core.set_version(hash);
+                state_ref.cache.put(hash, set_ver, key.clone(), v.clone());
+            } else {
+                state_ref.cache.remove(hash, key);
+            }
+            self.maybe_reclaim_on_write(state_ref);
+            state_ref.maybe_flush_counters(shard);
             updated
         }
 
@@ -537,7 +694,7 @@ mod ff_alloc {
         /// Returns aggregated per-thread read counters and global engine statistics.
         pub fn stats(&self) -> CacheStatsSnapshot {
             let mut snap = self.anchor.core.core_stats();
-            self.stats.aggregate_reads(&mut snap);
+            self.stats.aggregate_all(&mut snap);
             snap
         }
 

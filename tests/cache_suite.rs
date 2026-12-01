@@ -47,8 +47,12 @@ fn ff_exact_versioned_tls_and_cross_thread_insert_coherency() {
     let h2 = cache.register_thread();
 
     cache.insert(42, "alpha".to_string(), &h1);
+    // SIEVE initial_visited=false + 2nd-hit TLS promotion:
+    // 1st read marks visited; 2nd read promotes to h2's L1 TLS; 3rd read hits L1 TLS.
     assert_eq!(cache.get(&42, &h2).as_deref(), Some("alpha"));
+    assert_eq!(h2.tls_hits(), 0);
     assert_eq!(cache.get(&42, &h2).as_deref(), Some("alpha"));
+    assert_eq!(cache.get_with(&42, &h2, |s| s.len()), Some(5));
     assert!(h2.tls_hits() >= 1);
 
     // Cross-thread overwrite must immediately invalidate h2's TLS slot via per-set version bump (zero stale reads).
@@ -222,4 +226,122 @@ fn ff_daemon_lifecycle_and_reclaim() {
     cache.start_daemon();
     let _ = cache.reclaim();
     drop(cache);
+}
+
+#[test]
+fn v6_precheck_zero_alloc_get_with_and_narrow_headroom_churn() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TrackedVal {
+        val: u64,
+        clones: Arc<AtomicUsize>,
+    }
+
+    impl Clone for TrackedVal {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::Relaxed);
+            Self {
+                val: self.val,
+                clones: Arc::clone(&self.clones),
+            }
+        }
+    }
+
+    // 1. Pre-check strict_priority rejection performs 0 slab allocations and 0 retires.
+    let small: DualCacheFF<u64, u64, 1, 4, 16, 64, 8> = DualCacheFF::new();
+    let h = small.register_thread();
+    for k in 0u64..4 {
+        assert!(small.insert_with_control(k, k * 10, EntryControl::standard(), &h));
+    }
+    let hw_before = small.core().slab().allocated_high_water();
+    for k in 100u64..200 {
+        assert!(!small.insert_with_control(k, k, EntryControl::ephemeral(), &h));
+    }
+    assert_eq!(small.core().slab().allocated_high_water(), hw_before);
+    h.flush_stats();
+    assert_eq!(small.stats().pin_rejects, 100);
+
+    // 2. get_with zero-clone read API + SIEVE 2nd-hit TLS promotion.
+    let clones = Arc::new(AtomicUsize::new(0));
+    let tracked_cache: DualCacheFF<u64, TrackedVal, 4, 8, 16, 128, 8> = DualCacheFF::new();
+    let w = tracked_cache.register_thread();
+    let r = tracked_cache.register_thread();
+    tracked_cache.insert(
+        77,
+        TrackedVal {
+            val: 999,
+            clones: Arc::clone(&clones),
+        },
+        &w,
+    );
+    let after_insert = clones.load(Ordering::Relaxed);
+    assert_eq!(
+        tracked_cache.get_with(&77, &r, |v| v.val),
+        Some(999),
+        "1st global hit must succeed"
+    );
+    // 1st global hit sets visited=1 without promoting to TLS -> ZERO V::clone() calls!
+    assert_eq!(clones.load(Ordering::Relaxed), after_insert);
+    // 2nd global hit promotes to TLS (1 clone for TLS), 3rd hit serves from TLS (0 clones).
+    assert_eq!(tracked_cache.get_with(&77, &r, |v| v.val), Some(999));
+    assert_eq!(clones.load(Ordering::Relaxed), after_insert + 1);
+    assert_eq!(tracked_cache.get_with(&77, &r, |v| v.val), Some(999));
+    assert_eq!(clones.load(Ordering::Relaxed), after_insert + 1);
+    assert_eq!(r.tls_hits(), 1);
+
+    // 3. Narrow-headroom slab churn across threads + worker drop draining (0 leaks).
+    // 16 sets * 4 ways = 64 cache slots; TOTAL_CAP = 256 gives 192 headroom across 4 threads' 32-slot chunks.
+    let narrow: Arc<DualCacheFF<u64, u64, 16, 4, 32, 256, 8>> = Arc::new(DualCacheFF::new());
+    let threads = if cfg!(miri) { 2 } else { 4 };
+    let iters = if cfg!(miri) { 180usize } else { 1500usize };
+    let barrier = Arc::new(Barrier::new(threads));
+    thread::scope(|s| {
+        for tid in 0..threads {
+            let c = Arc::clone(&narrow);
+            let b = Arc::clone(&barrier);
+            s.spawn(move || {
+                let th = c.register_thread();
+                b.wait();
+                for op in 0..iters {
+                    let k = ((tid * 131 + op * 17) % 256) as u64;
+                    if op % 2 == 0 {
+                        assert!(c.insert_with_control(k, k ^ 7, EntryControl::standard(), &th));
+                    } else {
+                        let _ = c.get_with(&k, &th, |v| *v);
+                    }
+                }
+            });
+        }
+    });
+    let _ = narrow.reclaim();
+    assert!(narrow.stats().evictions > 0);
+    assert!(narrow.stats().reclaimed > 0);
+
+    // Exact 1.25x headroom (2,048 cache slots, 2,560 slab slots -> 512 headroom >= 4 threads * (32 + 64)).
+    #[cfg(not(miri))]
+    {
+        let tight: Arc<DualCacheFF<u64, u64, 512, 4, 32, 2560, 8>> = Arc::new(DualCacheFF::new());
+        let bar = Arc::new(Barrier::new(4));
+        thread::scope(|s| {
+            for tid in 0..4usize {
+                let c = Arc::clone(&tight);
+                let b = Arc::clone(&bar);
+                s.spawn(move || {
+                    let th = c.register_thread();
+                    b.wait();
+                    for op in 0..4000usize {
+                        let k = ((tid * 997 + op * 31) % 8192) as u64;
+                        if op % 2 == 0 {
+                            assert!(c.insert_with_control(k, k ^ 7, EntryControl::standard(), &th));
+                        } else {
+                            let _ = c.get_with(&k, &th, |v| *v);
+                        }
+                    }
+                });
+            }
+        });
+        let _ = tight.reclaim();
+        assert!(tight.stats().evictions > 0);
+        assert!(tight.stats().reclaimed > 0);
+    }
 }
