@@ -194,10 +194,11 @@ fn deterministic_zero_eviction_scan_resistance_under_cold_prefill_flood() {
     );
 
     // Flood with 32x capacity of cold PrefillBurst blocks (strict_priority=true, priority=0).
+    let mut admitted_bursts = 0u64;
     for i in 0..flood_pages {
         let burst_hash = KvBlockKey::chain_hash(0, 999, &[0xDEAD_0000 + i as u32]);
         let key = KvBlockKey::new(burst_hash, (i % 8) as u16, (i % 1024) as u32);
-        let _ = cache.insert(
+        if cache.insert(
             key,
             KvPageMeta::new(
                 (50_000 + i) as u32,
@@ -207,8 +208,11 @@ fn deterministic_zero_eviction_scan_resistance_under_cold_prefill_flood() {
                 KvPhase::PrefillBurst,
             ),
             &handle,
-        );
+        ) {
+            admitted_bursts += 1;
+        }
     }
+    assert!(admitted_bursts > 0);
 
     // Mathematically guaranteed 100.00% preservation for BOTH SharedPrefix and Hot-Decode!
     let probe_handle = cache.register_thread();
@@ -244,7 +248,7 @@ fn deterministic_zero_eviction_scan_resistance_under_cold_prefill_flood() {
     let stats = cache.stats();
     assert_eq!(stats.prefix_inserts, prefix_keys.len() as u64);
     assert_eq!(stats.decode_inserts, (decode_keys.len() + 1) as u64);
-    assert_eq!(stats.burst_inserts, flood_pages as u64);
+    assert_eq!(stats.burst_inserts, admitted_bursts);
     assert!(stats.evictions > 0);
     assert!(stats.reclaimed > 0);
 }

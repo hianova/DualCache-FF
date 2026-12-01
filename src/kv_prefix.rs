@@ -431,16 +431,18 @@ mod kv_alloc {
             }
             let control = control_for_phase(meta, next_use_dist);
             let inserted = self.cache.insert_with_control(key, meta, control, &handle.inner);
-            let shard = &self.phase_shards[handle.inner.shard_idx];
-            match meta.phase {
-                KvPhase::SharedPrefix => {
-                    shard.prefix_inserts.fetch_add(1, Ordering::Relaxed);
-                }
-                KvPhase::Decode => {
-                    shard.decode_inserts.fetch_add(1, Ordering::Relaxed);
-                }
-                KvPhase::PrefillBurst => {
-                    shard.burst_inserts.fetch_add(1, Ordering::Relaxed);
+            if inserted {
+                let shard = &self.phase_shards[handle.inner.shard_idx];
+                match meta.phase {
+                    KvPhase::SharedPrefix => {
+                        shard.prefix_inserts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    KvPhase::Decode => {
+                        shard.decode_inserts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    KvPhase::PrefillBurst => {
+                        shard.burst_inserts.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             inserted

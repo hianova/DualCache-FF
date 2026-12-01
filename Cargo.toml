@@ -23,7 +23,7 @@ quick_cache = "0.6"
 
 [[example]]
 name = "cache_bench"
-required-features = ["std"]
+required-features = ["std", "daemon"]
 
 [[example]]
 name = "llm_kv_bench"
@@ -31,7 +31,7 @@ required-features = ["std"]
 
 [[example]]
 name = "competitor_bench"
-required-features = ["std"]
+required-features = ["std", "daemon"]
 
 [lints.rust]
 warnings = "deny"
