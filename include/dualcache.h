@@ -230,7 +230,9 @@ bool dc_daemon_start(
 void dc_daemon_notify(dc_daemon_t *d);
 void dc_daemon_unpark(dc_daemon_t *d);
 void dc_daemon_unpark_after_ns(dc_daemon_t *d, int64_t delay_ns);
-#define dc_daemon_wakeups(d) ((d) ? DC_LD_ACQ(&(d)->wakeups) : 0ULL)
+static inline uint64_t dc_daemon_wakeups(dc_daemon_t *d) {
+    return d ? DC_LD_ACQ(&d->wakeups) : 0ULL;
+}
 void dc_daemon_stop(dc_daemon_t *d);
 
 /* DualCacheFF API */
@@ -238,16 +240,27 @@ bool dc_cache_init(dc_cache_t *c, const dc_cache_config_t *cfg);
 void dc_cache_destroy(dc_cache_t *c);
 void dc_cache_start_daemon(dc_cache_t *c);
 void dc_cache_stop_daemon(dc_cache_t *c);
-#define dc_cache_daemon_wakeups(c) ((c) ? dc_daemon_wakeups(&(c)->daemon) : 0ULL)
+static inline uint64_t dc_cache_daemon_wakeups(dc_cache_t *c) {
+    return c ? dc_daemon_wakeups(&c->daemon) : 0ULL;
+}
 dc_tls_handle_t *dc_cache_register_thread(dc_cache_t *c);
 void dc_cache_unregister_thread(dc_tls_handle_t *h);
 bool dc_cache_read(
     dc_cache_t *c, const void *key, dc_tls_handle_t *h, int mode,
     dc_read_cb cb, void *cb_ctx, void *out_val);
-#define dc_cache_get(c, k, h, o) ((o) && dc_cache_read((c), (k), (h), 0, NULL, NULL, (o)))
-#define dc_cache_get_with(c, k, h, cb, ctx) ((cb) && dc_cache_read((c), (k), (h), 0, (cb), (ctx), NULL))
-#define dc_cache_get_snapshot(c, k, h, o) ((o) && dc_cache_read((c), (k), (h), 1, NULL, NULL, (o)))
-#define dc_cache_get_consistent(c, k, h, o) ((o) && dc_cache_read((c), (k), (h), 2, NULL, NULL, (o)))
+static inline bool dc_cache_get(dc_cache_t *c, const void *k, dc_tls_handle_t *h, void *o) {
+    return o && dc_cache_read(c, k, h, 0, NULL, NULL, o);
+}
+static inline bool dc_cache_get_with(
+    dc_cache_t *c, const void *k, dc_tls_handle_t *h, dc_read_cb cb, void *ctx) {
+    return cb && dc_cache_read(c, k, h, 0, cb, ctx, NULL);
+}
+static inline bool dc_cache_get_snapshot(dc_cache_t *c, const void *k, dc_tls_handle_t *h, void *o) {
+    return o && dc_cache_read(c, k, h, 1, NULL, NULL, o);
+}
+static inline bool dc_cache_get_consistent(dc_cache_t *c, const void *k, dc_tls_handle_t *h, void *o) {
+    return o && dc_cache_read(c, k, h, 2, NULL, NULL, o);
+}
 bool dc_cache_insert_with_control(
     dc_cache_t *c, const void *key, const void *val, dc_entry_control_t ctrl, dc_tls_handle_t *h);
 #define dc_cache_insert(c, k, v, h) dc_cache_insert_with_control((c), (k), (v), dc_ctrl_standard(), (h))
@@ -260,7 +273,9 @@ bool dc_cache_remove(dc_cache_t *c, const void *key, dc_tls_handle_t *h);
 bool dc_cache_fetch_update(
     dc_cache_t *c, const void *key, dc_tls_handle_t *h, dc_update_cb cb, void *cb_ctx,
     void *out_new_val);
-#define dc_cache_clear(c) do { if (c) dc_cache_core_clear(&(c)->core, &(c)->domain); } while (0)
+static inline void dc_cache_clear(dc_cache_t *c) {
+    if (c) dc_cache_core_clear(&c->core, &c->domain);
+}
 size_t dc_cache_reclaim_step(dc_cache_t *c, size_t budget);
 #define dc_cache_reclaim(c) dc_cache_reclaim_step((c), 0u)
 dc_cache_stats_t dc_cache_stats(const dc_cache_t *c);
@@ -336,8 +351,12 @@ typedef struct {
 bool dc_prefix_kv_init(
     dc_prefix_kv_cache_t *kv, size_t sets, size_t ways, size_t tls_cap,
     size_t total_cap, size_t max_threads, bool daemon);
-#define dc_prefix_kv_destroy(kv) do { if (kv) dc_cache_destroy(&(kv)->cache); } while (0)
-#define dc_prefix_kv_register_thread(kv) ((kv) ? dc_cache_register_thread(&(kv)->cache) : NULL)
+static inline void dc_prefix_kv_destroy(dc_prefix_kv_cache_t *kv) {
+    if (kv) dc_cache_destroy(&kv->cache);
+}
+static inline dc_tls_handle_t *dc_prefix_kv_register_thread(dc_prefix_kv_cache_t *kv) {
+    return kv ? dc_cache_register_thread(&kv->cache) : NULL;
+}
 #define dc_prefix_kv_unregister_thread(h) dc_cache_unregister_thread(h)
 bool dc_prefix_kv_insert(
     dc_prefix_kv_cache_t *kv, dc_kv_block_key_t key, dc_kv_page_meta_t meta,
@@ -347,9 +366,14 @@ bool dc_prefix_kv_get(
     dc_kv_page_handle_t *out);
 #define dc_prefix_kv_get_for_tenant(kv, tid, k, h, out) \
     (dc_prefix_kv_get((kv), (k), (h), (out)) && (out)->meta.tenant_id == (tid))
-#define dc_prefix_kv_remove(kv, k, h) (((kv) && (k) && (h)) && dc_cache_remove(&(kv)->cache, (k), (h)))
+static inline bool dc_prefix_kv_remove(
+    dc_prefix_kv_cache_t *kv, const dc_kv_block_key_t *k, dc_tls_handle_t *h) {
+    return kv && k && h && dc_cache_remove(&kv->cache, k, h);
+}
 void dc_prefix_kv_clear(dc_prefix_kv_cache_t *kv);
-#define dc_prefix_kv_reclaim(kv) ((kv) ? dc_cache_reclaim(&(kv)->cache) : 0u)
+static inline size_t dc_prefix_kv_reclaim(dc_prefix_kv_cache_t *kv) {
+    return kv ? dc_cache_reclaim(&kv->cache) : 0u;
+}
 dc_kv_cache_stats_t dc_prefix_kv_stats(const dc_prefix_kv_cache_t *kv);
 
 /* Radix Tree */
@@ -384,7 +408,9 @@ typedef struct {
     atomic_size_t evict_cursor;
 } dc_radix_kv_cache_t;
 
-#define dc_radix_tree_init(t) do { if (t) memset((t), 0, sizeof(*(t))); } while (0)
+static inline void dc_radix_tree_init(dc_radix_prefix_tree_t *t) {
+    if (t) memset(t, 0, sizeof(*t));
+}
 void dc_radix_tree_destroy(dc_radix_prefix_tree_t *t);
 size_t dc_radix_tree_resident_len(const dc_radix_prefix_tree_t *t);
 const dc_radix_node_t *dc_radix_tree_node(
@@ -410,7 +436,9 @@ bool dc_radix_kv_init(
     dc_radix_kv_cache_t *rc, size_t sets, size_t ways, size_t tls_cap,
     size_t total_cap, size_t max_threads, bool daemon);
 void dc_radix_kv_destroy(dc_radix_kv_cache_t *rc);
-#define dc_radix_kv_register_thread(rc) ((rc) ? dc_prefix_kv_register_thread(&(rc)->kv) : NULL)
+static inline dc_tls_handle_t *dc_radix_kv_register_thread(dc_radix_kv_cache_t *rc) {
+    return rc ? dc_prefix_kv_register_thread(&rc->kv) : NULL;
+}
 #define dc_radix_kv_unregister_thread(h) dc_prefix_kv_unregister_thread(h)
 size_t dc_radix_kv_insert_prefix_chain(
     dc_radix_kv_cache_t *rc, uint64_t tenant_id,
@@ -431,7 +459,9 @@ size_t dc_radix_kv_evict_unpinned_leaves(
 bool dc_radix_kv_insert_prefill_burst(
     dc_radix_kv_cache_t *rc, dc_kv_block_key_t key, dc_kv_page_meta_t meta, dc_tls_handle_t *h);
 size_t dc_radix_kv_resident_len(dc_radix_kv_cache_t *rc);
-#define dc_radix_kv_active_pins(rc) ((rc) ? DC_LD_RLX(&(rc)->active_pins) : 0ULL)
+static inline uint64_t dc_radix_kv_active_pins(dc_radix_kv_cache_t *rc) {
+    return rc ? DC_LD_RLX(&rc->active_pins) : 0ULL;
+}
 
 /* =========================================================================
  * 5. Hierarchical Timer Wheel & TtlDualCache (csrc/dc_timer.c)
@@ -502,7 +532,9 @@ typedef struct {
 
 bool dc_ttl_cache_init(dc_ttl_dual_cache_t *tc, const dc_cache_config_t *cfg);
 void dc_ttl_cache_destroy(dc_ttl_dual_cache_t *tc);
-#define dc_ttl_cache_register_thread(tc) ((tc) ? dc_cache_register_thread(&(tc)->inner) : NULL)
+static inline dc_tls_handle_t *dc_ttl_cache_register_thread(dc_ttl_dual_cache_t *tc) {
+    return tc ? dc_cache_register_thread(&tc->inner) : NULL;
+}
 #define dc_ttl_cache_unregister_thread(h) dc_cache_unregister_thread(h)
 void dc_ttl_cache_advance_tick(dc_ttl_dual_cache_t *tc, uint64_t now_tick);
 bool dc_ttl_cache_insert_at_with_control(
@@ -517,7 +549,9 @@ size_t dc_ttl_cache_sweep_expired(
     dc_ttl_dual_cache_t *tc, uint64_t now_tick, dc_tls_handle_t *h);
 size_t dc_ttl_cache_active_timers(dc_ttl_dual_cache_t *tc);
 void dc_ttl_cache_clear(dc_ttl_dual_cache_t *tc);
-#define dc_ttl_cache_stats(tc) dc_cache_stats((tc) ? &(tc)->inner : NULL)
+static inline dc_cache_stats_t dc_ttl_cache_stats(const dc_ttl_dual_cache_t *tc) {
+    return dc_cache_stats(tc ? &tc->inner : NULL);
+}
 
 /* =========================================================================
  * 6. Cold-Tier Compression & ColdTierStore (csrc/dc_cold_tier.c)
@@ -588,13 +622,19 @@ static inline bool dc_bitpacked_u64_get(const dc_bitpacked_u64_page_t *p, size_t
     return true;
 }
 bool dc_bitpacked_u64_decode_all(const dc_bitpacked_u64_page_t *p, uint64_t *out);
-#define dc_bitpacked_u64_raw_bytes(p) ((p) ? (p)->len * sizeof(uint64_t) : 0u)
-#define dc_bitpacked_u64_compressed_bytes(p) ((!(p) || (p)->len == 0u) ? 0u : (DC_BITPACKED_HDR_BYTES + (p)->packed_len))
+static inline size_t dc_bitpacked_u64_raw_bytes(const dc_bitpacked_u64_page_t *p) {
+    return p ? p->len * sizeof(uint64_t) : 0u;
+}
+static inline size_t dc_bitpacked_u64_compressed_bytes(const dc_bitpacked_u64_page_t *p) {
+    return (!p || p->len == 0u) ? 0u : (DC_BITPACKED_HDR_BYTES + p->packed_len);
+}
 
 bool dc_lossless_encode(dc_lossless_float_page_t *p, const void *values, size_t len, bool is_f32);
 bool dc_lossless_get(const dc_lossless_float_page_t *p, size_t idx, void *out);
 bool dc_lossless_decode_all(const dc_lossless_float_page_t *p, void *out);
-#define dc_lossless_destroy(p) do { if (p) { free((p)->data); memset((p), 0, sizeof(*(p))); } } while (0)
+static inline void dc_lossless_destroy(dc_lossless_float_page_t *p) {
+    if (p) { free(p->data); memset(p, 0, sizeof(*p)); }
+}
 
 #define dc_lossless_f64_encode(p, v, n) dc_lossless_encode((p), (v), (n), false)
 #define dc_lossless_f64_destroy(p) dc_lossless_destroy(p)
@@ -606,10 +646,16 @@ bool dc_lossless_decode_all(const dc_lossless_float_page_t *p, void *out);
 
 bool dc_quantized_kv_encode(
     dc_quantized_kv_page_t *p, const float *values, size_t len, dc_quant_bits_t bits);
-#define dc_quantized_kv_destroy(p) do { if (p) { free((p)->packed); memset((p), 0, sizeof(*(p))); } } while (0)
+static inline void dc_quantized_kv_destroy(dc_quantized_kv_page_t *p) {
+    if (p) { free(p->packed); memset(p, 0, sizeof(*p)); }
+}
 bool dc_quantized_kv_reconstruct(const dc_quantized_kv_page_t *p, float *out);
-#define dc_quantized_kv_raw_bytes(p) ((p) ? (p)->len * sizeof(float) : 0u)
-#define dc_quantized_kv_compressed_bytes(p) ((!(p) || (p)->len == 0u) ? 0u : (DC_QUANTIZED_HDR_BYTES + (p)->packed_len))
+static inline size_t dc_quantized_kv_raw_bytes(const dc_quantized_kv_page_t *p) {
+    return p ? p->len * sizeof(float) : 0u;
+}
+static inline size_t dc_quantized_kv_compressed_bytes(const dc_quantized_kv_page_t *p) {
+    return (!p || p->len == 0u) ? 0u : (DC_QUANTIZED_HDR_BYTES + p->packed_len);
+}
 
 void dc_cold_page_destroy(dc_cold_page_t *p);
 void dc_cold_page_sizes(const dc_cold_page_t *p, size_t *raw, size_t *pay, size_t *comp);

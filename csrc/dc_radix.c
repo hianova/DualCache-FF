@@ -120,7 +120,8 @@ static bool rdx_probe(const dc_radix_prefix_tree_t *t, uint64_t tid, uint64_t ph
         uint8_t st = t->states[idx];
         if (st == RDX_EMPTY) { if (out_idx) *out_idx = (fdel != SIZE_MAX) ? fdel : idx; return false; }
         if (st == RDX_OCC && t->nodes[idx].tenant_id == tid && t->nodes[idx].prefix_hash == ph) {
-            if (out_idx) *out_idx = idx; return true;
+            if (out_idx) *out_idx = idx;
+            return true;
         }
         if (st == RDX_DEL && fdel == SIZE_MAX) fdel = idx;
     }

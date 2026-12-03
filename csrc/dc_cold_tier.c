@@ -11,7 +11,8 @@ void dc_frame_of_reference_width(const uint64_t *vals, size_t len, uint64_t *out
     if (!vals || !len) { if (out_mn) *out_mn = 0; if (out_bw) *out_bw = 0; return; }
     uint64_t mn = vals[0], mx = vals[0];
     for (size_t i = 1; i < len; i++) { if (vals[i] < mn) mn = vals[i]; if (vals[i] > mx) mx = vals[i]; }
-    if (out_mn) *out_mn = mn; if (out_bw) *out_bw = dc_minimal_bit_width(mx - mn);
+    if (out_mn) *out_mn = mn;
+    if (out_bw) *out_bw = dc_minimal_bit_width(mx - mn);
 }
 
 uint64_t dc_unpack_u64_from_bytes(
@@ -265,7 +266,9 @@ void dc_cold_page_sizes(const dc_cold_page_t *p, size_t *raw, size_t *pay, size_
             r = p->u.qkv.len * 4u; py = p->u.qkv.packed_len; c = p->u.qkv.len ? (DC_QUANTIZED_HDR_BYTES + py) : 0u;
         }
     }
-    if (raw) *raw = r; if (pay) *pay = py; if (comp) *comp = c;
+    if (raw) *raw = r;
+    if (pay) *pay = py;
+    if (comp) *comp = c;
 }
 
 static bool cold_eq_default(const void *a, const void *b, size_t sz, void *ctx) {
@@ -291,7 +294,8 @@ static dc_cold_entry_t **cold_find_slot(
     const dc_cold_tier_store_t *s, const void *key, size_t *out_b, uint64_t *out_h) {
     uint64_t h = s->hash_fn(key, s->key_size, s->user_ctx);
     size_t b = (size_t)h & (s->bucket_cap - 1u);
-    if (out_b) *out_b = b; if (out_h) *out_h = h;
+    if (out_b) *out_b = b;
+    if (out_h) *out_h = h;
     dc_cold_entry_t **pp = &s->buckets[b];
     while (*pp && ((*pp)->hash != h || !s->eq_fn((*pp)->key, key, s->key_size, s->user_ctx))) pp = &(*pp)->next;
     return pp;
