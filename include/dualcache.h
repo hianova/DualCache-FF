@@ -615,7 +615,9 @@ typedef struct {
 #define DC_QUANTIZED_HDR_BYTES 13u
 
 bool dc_bitpacked_u64_encode(dc_bitpacked_u64_page_t *p, const uint64_t *values, size_t len);
-#define dc_bitpacked_u64_destroy(p) do { if (p) { free((p)->packed); memset((p), 0, sizeof(*(p))); } } while (0)
+static inline void dc_bitpacked_u64_destroy(dc_bitpacked_u64_page_t *p) {
+    if (p) { free(p->packed); memset(p, 0, sizeof(*p)); }
+}
 static inline bool dc_bitpacked_u64_get(const dc_bitpacked_u64_page_t *p, size_t idx, uint64_t *out) {
     if (!p || idx >= p->len || !out) return false;
     *out = dc_unpack_u64_from_bytes(p->packed, p->packed_len, p->min_val, p->bit_width, idx);
