@@ -97,7 +97,7 @@ bool dc_set_table_init(dc_set_table_t *t, size_t num_sets, size_t ways) {
     if (!t || !is_pow2(num_sets) || !is_pow2(ways) || ways > DC_MAX_WAYS) {
         return false;
     }
-    t->sets = (dc_cache_set_t *)calloc(num_sets, sizeof(dc_cache_set_t));
+    t->sets = (dc_cache_set_t *)dc_aligned_zalloc(DC_CACHE_LINE_BYTES, num_sets * sizeof(dc_cache_set_t));
     if (!t->sets) return false;
     t->num_sets = num_sets;
     t->ways = ways;

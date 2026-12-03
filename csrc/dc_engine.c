@@ -443,7 +443,7 @@ bool dc_cache_init(dc_cache_t *c, const dc_cache_config_t *cfg) {
     if ((tc & (tc - 1u)) || !dc_cache_core_init(&c->core, cfg)) return false;
     dc_qsbr_domain_init(&c->domain, mt);
     c->max_threads = c->domain.max_threads;
-    c->shards = calloc(c->max_threads, sizeof(*c->shards));
+    c->shards = dc_aligned_zalloc(DC_CACHE_LINE_BYTES, c->max_threads * sizeof(*c->shards));
     if (!c->shards) { dc_cache_core_destroy(&c->core); return false; }
     c->tls_cap = tc;
     if (cfg->enable_daemon) dc_cache_start_daemon(c);
@@ -473,7 +473,7 @@ void dc_cache_stop_daemon(dc_cache_t *c) {
 
 dc_tls_handle_t *dc_cache_register_thread(dc_cache_t *c) {
     if (!c || !c->max_threads) return NULL;
-    dc_tls_handle_t *h = (dc_tls_handle_t *)calloc(1, sizeof(dc_tls_handle_t));
+    dc_tls_handle_t *h = (dc_tls_handle_t *)dc_aligned_zalloc(DC_CACHE_LINE_BYTES, sizeof(dc_tls_handle_t));
     if (!h || !dc_qsbr_register(&c->domain, &h->participant)) { free(h); return NULL; }
     size_t msz = c->tls_cap * sizeof(dc_tls_slot_meta_t);
     h->tls_cap = c->tls_cap;

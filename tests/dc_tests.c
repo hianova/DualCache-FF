@@ -782,7 +782,8 @@ static void test_lpm_splits_and_deterministic_key_chaining(void) {
     assert(ka[2].prefix_hash != kb[2].prefix_hash);
 
     const uint32_t *probe[4] = { s0, s1, un, ua };
-    assert(dc_radix_tree_longest_prefix_match(&tree, 7ULL, probe, la, 4u, mk) == 2u);
+    const size_t lprobe[4] = { 4, 4, 2, 2 };
+    assert(dc_radix_tree_longest_prefix_match(&tree, 7ULL, probe, lprobe, 4u, mk) == 2u);
     assert(mk[0].prefix_hash == ka[0].prefix_hash && mk[1].prefix_hash == ka[1].prefix_hash);
     const dc_radix_node_t *n1 = dc_radix_tree_node(&tree, 7ULL, ka[1].prefix_hash);
     assert(n1 && n1->pin_count == 2u && n1->child_refs == 2u);

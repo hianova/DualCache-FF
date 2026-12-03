@@ -36,6 +36,15 @@ extern "C" {
 #define DC_CACHE_ALIGN _Alignas(64)
 #endif
 
+static inline void *dc_aligned_zalloc(size_t align, size_t size) {
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if (size == 0u) size = align;
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, align, size) != 0) return NULL;
+    memset(ptr, 0, size);
+    return ptr;
+}
+
 static inline void dc_cpu_relax(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     __asm__ __volatile__("yield" ::: "memory");
