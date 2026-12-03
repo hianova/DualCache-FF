@@ -68,13 +68,13 @@ bool dc_select_victim_in_set(
 #define DC_MAX_WAYS 16u
 
 typedef struct {
-    DC_CACHE_ALIGN atomic_uint_fast64_t tags;
+    DC_CACHE_ALIGN _Atomic uint64_t tags;
     struct {
-        atomic_uint_fast64_t handle;
-        atomic_uint_fast64_t meta;
+        _Atomic uint64_t handle;
+        _Atomic uint64_t meta;
     } slots[DC_MAX_WAYS];
     atomic_uchar hand;
-    atomic_uint_fast64_t version;
+    _Atomic uint64_t version;
 } dc_cache_set_t;
 
 typedef struct {
@@ -164,8 +164,8 @@ typedef struct {
     dc_elem_drop_fn key_drop_fn, val_drop_fn;
     void *user_ctx;
     DC_CACHE_ALIGN atomic_size_t reclaim_cursor;
-    DC_CACHE_ALIGN atomic_uint_fast64_t invalidate_epoch;
-    DC_CACHE_ALIGN atomic_uint_fast64_t cnt[4];
+    DC_CACHE_ALIGN _Atomic uint64_t invalidate_epoch;
+    DC_CACHE_ALIGN _Atomic uint64_t cnt[4];
 } dc_cache_core_t;
 
 typedef struct {
@@ -179,7 +179,7 @@ typedef struct {
     pthread_t thread;
     bool started;
     atomic_bool running, pending;
-    atomic_uint_fast64_t wakeups, deadline_ns;
+    _Atomic uint64_t wakeups, deadline_ns;
     dc_daemon_tick_cb on_tick;
     dc_daemon_timeout_cb next_timeout;
     void *ctx;
@@ -188,7 +188,7 @@ typedef struct {
 typedef struct {
     dc_cache_core_t core;
     dc_qsbr_domain_t domain;
-    struct { DC_CACHE_ALIGN atomic_uint_fast64_t v[7]; } *shards;
+    struct { DC_CACHE_ALIGN _Atomic uint64_t v[7]; } *shards;
     size_t max_threads, tls_cap;
     atomic_bool reclaim_lock, daemon_active;
     dc_daemon_t daemon;
@@ -330,7 +330,7 @@ void dc_prefix_hasher_push(
 
 typedef struct {
     dc_cache_t cache;
-    struct { DC_CACHE_ALIGN atomic_uint_fast64_t v[3]; } phase_shards[64u];
+    struct { DC_CACHE_ALIGN _Atomic uint64_t v[3]; } phase_shards[64u];
 } dc_prefix_kv_cache_t;
 
 bool dc_prefix_kv_init(
@@ -379,8 +379,8 @@ typedef struct {
         dc_radix_prefix_tree_t tree;
     } shards[DC_RADIX_SHARDS];
     dc_prefix_kv_cache_t kv;
-    atomic_uint_fast32_t next_page_id;
-    atomic_uint_fast64_t active_pins;
+    _Atomic uint32_t next_page_id;
+    _Atomic uint64_t active_pins;
     atomic_size_t evict_cursor;
 } dc_radix_kv_cache_t;
 
@@ -493,7 +493,7 @@ typedef struct {
     DC_CACHE_ALIGN dc_spin_mutex_t wheel_lock;
     dc_timer_wheel_t wheel;
     dc_spin_mutex_t stripes[DC_TIMER_WRITE_STRIPES];
-    DC_CACHE_ALIGN atomic_uint_fast64_t next_gen, current_tick;
+    DC_CACHE_ALIGN _Atomic uint64_t next_gen, current_tick;
     size_t user_val_size;
     dc_copy_fn user_val_clone_fn;
     dc_elem_drop_fn user_val_drop_fn;
@@ -623,7 +623,7 @@ typedef struct {
     void *user_ctx;
     struct dc_cold_entry_s **buckets;
     uint64_t raw_bytes, compressed_bytes, payload_bytes, demotions, promotions;
-    atomic_uint_fast64_t hits, misses;
+    _Atomic uint64_t hits, misses;
 } dc_cold_tier_store_t;
 
 bool dc_cold_store_init(

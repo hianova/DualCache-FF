@@ -1,6 +1,10 @@
 #ifndef DC_PRIM_H
 #define DC_PRIM_H
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <limits.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -106,12 +110,12 @@ static inline void dc_spin_mutex_unlock(dc_spin_mutex_t *m) { DC_ST_REL(&m->lock
 typedef void (*dc_drop_fn)(void *ptr);
 
 typedef struct {
-    DC_CACHE_ALIGN atomic_uint_fast64_t epoch;
+    DC_CACHE_ALIGN _Atomic uint64_t epoch;
 } dc_qsbr_slot_t;
 
 typedef struct {
-    DC_CACHE_ALIGN atomic_uint_fast64_t global_epoch;
-    DC_CACHE_ALIGN atomic_uint_fast64_t active_mask;
+    DC_CACHE_ALIGN _Atomic uint64_t global_epoch;
+    DC_CACHE_ALIGN _Atomic uint64_t active_mask;
     dc_qsbr_slot_t slots[DC_QSBR_MAX_THREADS];
     size_t max_threads;
 } dc_qsbr_domain_t;
@@ -228,14 +232,14 @@ typedef struct {
 } dc_local_slab_pool_t;
 
 typedef struct {
-    atomic_uint_fast64_t state;
-    atomic_uint_fast32_t next_free;
-    atomic_uint_fast64_t retired_epoch;
+    _Atomic uint64_t state;
+    _Atomic uint32_t next_free;
+    _Atomic uint64_t retired_epoch;
 } dc_slab_slot_meta_t;
 
 typedef struct {
-    DC_CACHE_ALIGN atomic_uint_fast32_t bump;
-    DC_CACHE_ALIGN atomic_uint_fast64_t free_head;
+    DC_CACHE_ALIGN _Atomic uint32_t bump;
+    DC_CACHE_ALIGN _Atomic uint64_t free_head;
     size_t capacity;
     size_t elem_size;
     dc_drop_fn drop_elem;

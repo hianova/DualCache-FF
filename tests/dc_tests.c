@@ -60,8 +60,8 @@ static uint64_t det_rng(uint64_t *state) {
  * 1. Daemon test (lib)
  * ========================================================================= */
 typedef struct {
-    atomic_uint_fast64_t ticks;
-    atomic_uint_fast64_t armed_ns;
+    _Atomic uint64_t ticks;
+    _Atomic uint64_t armed_ns;
 } daemon_test_ctx_t;
 
 static void dtest_tick(void *ctx) {

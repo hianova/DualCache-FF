@@ -180,7 +180,7 @@ static bool core_install_slot(
     dc_cache_core_t *c, dc_cache_set_t *set, size_t w, uint64_t exp_raw,
     uint64_t base_meta, uint64_t hash, uint16_t min_pin, uint8_t next_hand,
     int mode, dc_slot_handle_t nh, dc_qsbr_domain_t *dom, dc_local_slab_pool_t *pool, uint64_t *ls) {
-    atomic_uint_fast64_t *hp = &set->slots[w].handle, *mp = &set->slots[w].meta;
+    _Atomic uint64_t *hp = &set->slots[w].handle, *mp = &set->slots[w].meta;
     uint64_t exp = exp_raw;
     if (!DC_CAS_SC(hp, &exp, DC_INSTALLING_RAW)) return false;
     uint64_t cur_meta = DC_LD_SC(mp);
@@ -276,7 +276,7 @@ static bool core_slot_action(
         bool found = core_find_slot(c, set, hash, key, &g, &sh);
         dc_qsbr_unpin(&g);
         if (!found) { if (sh.saw) { dc_backoff_snooze(&bo); continue; } return false; }
-        atomic_uint_fast64_t *hp = &set->slots[sh.w].handle, *mp = &set->slots[sh.w].meta;
+        _Atomic uint64_t *hp = &set->slots[sh.w].handle, *mp = &set->slots[sh.w].meta;
         if (op == 3) {
             if (DC_CAS_SC(hp, &sh.raw, DC_INSTALLING_RAW)) {
                 DC_ST_RLX(mp, 0ULL); dc_cache_set_clear_lane_tag(set, c->table.ways, sh.w);
@@ -309,7 +309,7 @@ void dc_cache_core_clear(dc_cache_core_t *c, dc_qsbr_domain_t *dom) {
     for (size_t s = 0; s < c->table.num_sets; s++) {
         dc_cache_set_t *set = &c->table.sets[s];
         for (size_t w = 0; w < c->table.ways; w++) {
-            atomic_uint_fast64_t *hp = &set->slots[w].handle;
+            _Atomic uint64_t *hp = &set->slots[w].handle;
             dc_backoff_t bo; dc_backoff_init(&bo);
             for (uint64_t cur = DC_LD_ACQ(hp); cur != DC_SLOT_EMPTY_RAW; cur = DC_LD_ACQ(hp)) {
                 if (cur == DC_INSTALLING_RAW) { dc_backoff_snooze(&bo); continue; }
@@ -345,7 +345,7 @@ dc_cache_stats_t dc_cache_core_stats(const dc_cache_core_t *c) {
  * Stats Flushing & Event-Driven Daemon
  * ========================================================================= */
 static void flush_handle_counters(dc_tls_handle_t *h) {
-    atomic_uint_fast64_t *sh = h->cache->shards[h->participant.idx].v;
+    _Atomic uint64_t *sh = h->cache->shards[h->participant.idx].v;
     for (int i = 0; i < 7; i++) if (h->stats_buf[i]) { DC_ADD_RLX(&sh[i], h->stats_buf[i]); h->stats_buf[i] = 0ULL; }
 }
 
