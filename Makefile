@@ -2,7 +2,7 @@
 
 CC ?= cc
 AR ?= ar
-CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iinclude
+CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iinclude -I../FLOW/sdk
 LDFLAGS := -lpthread -lm
 
 LEAN ?= $(shell command -v lean || echo $(HOME)/.elan/bin/lean)

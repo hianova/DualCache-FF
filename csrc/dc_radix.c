@@ -1,14 +1,11 @@
 #include "dualcache.h"
+#include "flow_prim.h"
 
 #define SPLITMIX_GAMMA 0x9E3779B97F4A7C15ULL
 #define SPLITMIX_M1    0xBF58476D1CE4E5B9ULL
-#define SPLITMIX_M2    0x94D049BB133111EBULL
 
 static inline uint64_t mix64(uint64_t z) {
-    z += SPLITMIX_GAMMA;
-    z = (z ^ (z >> 30)) * SPLITMIX_M1;
-    z = (z ^ (z >> 27)) * SPLITMIX_M2;
-    return z ^ (z >> 31);
+    return flow_splitmix64_next(&z);
 }
 
 uint64_t dc_kv_tenant_root_hash(uint64_t tid) { return mix64(tid ^ 0x517CC1B727220A95ULL); }
