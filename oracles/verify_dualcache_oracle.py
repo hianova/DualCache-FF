@@ -14,8 +14,11 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import random
+import subprocess
 import sys
 
 TAG_MASK = 0xFFFF
@@ -330,12 +333,48 @@ def verify_competitive_hit_rates() -> None:
     )
 
 
+def verify_c_cli_and_library() -> None:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    lib_path = os.path.join(root, "build", "libdualcache.a")
+    cli_path = os.path.join(root, "build", "dualcache_cli")
+    if not os.path.isfile(lib_path):
+        raise AssertionError(f"Missing C17 static library: {lib_path}")
+    if not os.path.isfile(cli_path):
+        raise AssertionError(f"Missing C17 CLI binary: {cli_path}")
+
+    st = subprocess.run([cli_path, "selftest"], capture_output=True, text=True, timeout=30)
+    assert st.returncode == 0 and "SELFTEST_PASS" in st.stdout, f"selftest failed: {st.stderr}"
+
+    ov = subprocess.run(
+        [cli_path, "oracle-vectors", "--json"], capture_output=True, text=True, timeout=30
+    )
+    assert ov.returncode == 0, f"oracle-vectors failed: {ov.stderr}"
+    data = json.loads(ov.stdout)
+
+    for mv in data["meta_vectors"]:
+        expected = pack_meta(mv["tag"], mv["visited"], mv["priority"], mv["pin"], mv["dist"])
+        assert mv["packed"] == expected, f"C meta mismatch: {mv['packed']} vs {expected}"
+
+    for vv in data["victim_vectors"]:
+        ref = ref_select_victim(vv["metas"], vv["hand"], vv["incoming_prio"], vv["strict"])
+        if ref is None:
+            assert vv["decision"] is None
+        else:
+            got = (
+                vv["decision"]["way"],
+                vv["decision"]["next_hand"],
+                vv["decision"]["clear_visited_mask"],
+            )
+            assert got == ref, f"C victim mismatch: {got} vs {ref}"
+
+
 def main() -> int:
     rng = random.Random(0x517CC1B727220A95)
     verify_bitpacking(rng)
     verify_swar_tags(rng)
     verify_sieve_and_2nd_hit_tls()
     verify_victim_invariants(rng)
+    verify_c_cli_and_library()
     verify_competitive_hit_rates()
     return 0
 

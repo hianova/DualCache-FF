@@ -1,16 +1,46 @@
-# DualCache-FF v6.0.0 — Zero-Heuristic Deterministic Single-Copy Cache
+# DualCache-FF v6.0.0 — Pure C17 Zero-Heuristic Deterministic Single-Copy Cache
+
+CC ?= cc
+AR ?= ar
+CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iinclude
+LDFLAGS := -lpthread -lm
 
 LEAN ?= $(shell command -v lean || echo $(HOME)/.elan/bin/lean)
 LEANCHECKER ?= $(shell command -v leanchecker || echo $(HOME)/.elan/bin/leanchecker)
-CARGO ?= cargo
 PYTHON ?= python3
+AUDITOR ?= $(shell command -v auditor || echo $(HOME)/.local/bin/auditor)
 
-BUILD_LEAN := $(abspath build/lean)
+BUILD_DIR := build
+OBJ_DIR := $(BUILD_DIR)/obj
+BUILD_LEAN := $(abspath $(BUILD_DIR)/lean)
 OLEANS := $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean $(BUILD_LEAN)/DualCache.olean
 
-.PHONY: all lean check test clippy oracle verify-all clean
+LIB_SRCS := csrc/dc_slab.c csrc/dc_tiers.c csrc/dc_engine.c csrc/dc_radix.c csrc/dc_timer.c csrc/dc_cold_tier.c
+LIB_OBJS := $(patsubst csrc/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
+LIB_OUT := $(BUILD_DIR)/libdualcache.a
+CLI_OUT := $(BUILD_DIR)/dualcache_cli
+TEST_OUT := $(BUILD_DIR)/dc_tests
 
-all: lean test
+.PHONY: all build lean test oracle audit verify-all clean
+
+all: build test
+
+$(OBJ_DIR):
+	@mkdir -p $(OBJ_DIR)
+
+$(OBJ_DIR)/%.o: csrc/%.c include/dc_prim.h include/dualcache.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(LIB_OUT): $(LIB_OBJS)
+	$(AR) rcs $@ $^
+
+$(CLI_OUT): csrc/dc_cli.c $(LIB_OUT) include/dc_prim.h include/dualcache.h
+	$(CC) $(CFLAGS) $< $(LIB_OUT) $(LDFLAGS) -o $@
+
+$(TEST_OUT): tests/dc_tests.c $(LIB_OUT) include/dc_prim.h include/dualcache.h
+	$(CC) $(CFLAGS) $< $(LIB_OUT) $(LDFLAGS) -o $@
+
+build: $(LIB_OUT) $(CLI_OUT) $(TEST_OUT)
 
 lean: $(OLEANS)
 	@echo "[GATE leanchecker] Verifying DualCache.olean..."
@@ -31,21 +61,18 @@ $(BUILD_LEAN)/DualCache.olean: DualCache.lean $(BUILD_LEAN)/DualCache/Theory.ole
 	@mkdir -p $(BUILD_LEAN)
 	LEAN_PATH="$(BUILD_LEAN)" $(LEAN) -DwarningAsError=true -R . -o $@ $<
 
-check:
-	$(CARGO) check --no-default-features
-	$(CARGO) check --no-default-features --features alloc
+test: build
+	./$(TEST_OUT)
+	./$(CLI_OUT) selftest
 
-test: check
-	$(CARGO) test --all-features
-
-clippy:
-	$(CARGO) clippy --all-targets --all-features -- -D warnings
-
-oracle:
+oracle: build
 	$(PYTHON) oracles/verify_dualcache_oracle.py
 
-verify-all: lean test clippy oracle
-	@echo "[ALL GATES PASSED] DualCache-FF v6.0.0 Zero-Heuristic verification complete."
+audit: build
+	$(AUDITOR) scan -C . --bugs
+
+verify-all: lean build test oracle audit
+	@echo "[ALL GATES PASSED] DualCache-FF v6.0.0 C17 verification complete."
 
 clean:
-	rm -rf build
+	rm -rf $(BUILD_DIR)
