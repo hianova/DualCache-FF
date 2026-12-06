@@ -13,7 +13,7 @@ AUDITOR ?= $(shell command -v auditor || echo $(HOME)/.local/bin/auditor)
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 BUILD_LEAN := $(abspath $(BUILD_DIR)/lean)
-OLEANS := $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean $(BUILD_LEAN)/DualCache.olean
+OLEANS := $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean $(BUILD_LEAN)/DualCache/Wave5Cert.olean $(BUILD_LEAN)/DualCache.olean
 
 LIB_SRCS := csrc/dc_slab.c csrc/dc_tiers.c csrc/dc_engine.c csrc/dc_radix.c csrc/dc_timer.c csrc/dc_cold_tier.c
 LIB_OBJS := $(patsubst csrc/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
@@ -43,10 +43,11 @@ $(TEST_OUT): tests/dc_tests.c $(LIB_OUT) include/dc_prim.h include/dualcache.h
 build: $(LIB_OUT) $(CLI_OUT) $(TEST_OUT)
 
 lean: $(OLEANS)
-	@echo "[GATE leanchecker] Verifying DualCache.olean..."
+	@echo "[GATE leanchecker] Verifying DualCache.olean & DualCache.Wave5Cert..."
 	LEAN_PATH="$(BUILD_LEAN)" $(LEANCHECKER) DualCache
+	LEAN_PATH="$(BUILD_LEAN)" $(LEANCHECKER) DualCache.Wave5Cert
 	@echo "[GATE hygiene] Ensuring zero sorry / axiom / native_decide..."
-	@! grep -rnE '\b(sorry|axiom|native_decide)\b' DualCache DualCache.lean
+	@! grep -rnE '\b(sorry|axiom|native_decide|set_option)\b' DualCache DualCache.lean
 	@echo "[PASS] Pure-Init Lean 4 proofs verified."
 
 $(BUILD_LEAN)/DualCache/Theory.olean: DualCache/Theory.lean
@@ -57,7 +58,11 @@ $(BUILD_LEAN)/DualCache/V5Theorems.olean: DualCache/V5Theorems.lean
 	@mkdir -p $(BUILD_LEAN)/DualCache
 	LEAN_PATH="$(BUILD_LEAN)" $(LEAN) -DwarningAsError=true -R . -o $@ $<
 
-$(BUILD_LEAN)/DualCache.olean: DualCache.lean $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean
+$(BUILD_LEAN)/DualCache/Wave5Cert.olean: DualCache/Wave5Cert.lean $(BUILD_LEAN)/DualCache/Theory.olean
+	@mkdir -p $(BUILD_LEAN)/DualCache
+	LEAN_PATH="$(BUILD_LEAN)" $(LEAN) -DwarningAsError=true -R . -o $@ $<
+
+$(BUILD_LEAN)/DualCache.olean: DualCache.lean $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean $(BUILD_LEAN)/DualCache/Wave5Cert.olean
 	@mkdir -p $(BUILD_LEAN)
 	LEAN_PATH="$(BUILD_LEAN)" $(LEAN) -DwarningAsError=true -R . -o $@ $<
 

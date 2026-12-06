@@ -63,18 +63,19 @@ bool dc_bitpacked_u64_encode(dc_bitpacked_u64_page_t *p, const uint64_t *vals, s
     p->len = len;
     if (p->bit_width == 0u) return true;
     size_t tb = dc_bit_packed_byte_len(len, p->bit_width);
-    p->packed = (uint8_t *)calloc(tb, 1u);
-    if (!p->packed) return false;
-    p->packed_len = tb;
+    uint8_t *packed = (uint8_t *)calloc(tb, 1u);
+    if (!packed) return false;
     for (size_t i = 0; i < len; i++) {
         uint64_t d = vals[i] - p->min_val;
         size_t bo = i * (size_t)p->bit_width, bi = bo >> 3;
         uint32_t bib = (uint32_t)(bo & 7u);
         size_t bn = ((size_t)bib + (size_t)p->bit_width + 7u) >> 3, lim = (bn < 8u) ? bn : 8u;
         uint64_t low = d << bib;
-        for (size_t b = 0; b < lim; b++) p->packed[bi + b] |= (uint8_t)((low >> (b * 8u)) & 0xFFULL);
-        if (bn == 9u) p->packed[bi + 8u] |= (uint8_t)(d >> (64u - bib));
+        for (size_t b = 0; b < lim; b++) packed[bi + b] |= (uint8_t)((low >> (b * 8u)) & 0xFFULL);
+        if (bn == 9u) packed[bi + 8u] |= (uint8_t)(d >> (64u - bib));
     }
+    p->packed = packed;
+    p->packed_len = tb;
     return true;
 }
 

@@ -97,19 +97,20 @@ bool dc_set_table_init(dc_set_table_t *t, size_t num_sets, size_t ways) {
     if (!t || !is_pow2(num_sets) || !is_pow2(ways) || ways > DC_MAX_WAYS) {
         return false;
     }
-    t->sets = (dc_cache_set_t *)dc_aligned_zalloc(DC_CACHE_LINE_BYTES, num_sets * sizeof(dc_cache_set_t));
-    if (!t->sets) return false;
-    t->num_sets = num_sets;
-    t->ways = ways;
+    dc_cache_set_t *sets = (dc_cache_set_t *)dc_aligned_zalloc(DC_CACHE_LINE_BYTES, num_sets * sizeof(dc_cache_set_t));
+    if (!sets) return false;
     for (size_t s = 0; s < num_sets; s++) {
-        atomic_init(&t->sets[s].tags, 0ULL);
-        atomic_init(&t->sets[s].hand, 0);
-        atomic_init(&t->sets[s].version, 1ULL);
+        atomic_init(&sets[s].tags, 0ULL);
+        atomic_init(&sets[s].hand, 0);
+        atomic_init(&sets[s].version, 1ULL);
         for (size_t w = 0; w < DC_MAX_WAYS; w++) {
-            atomic_init(&t->sets[s].slots[w].handle, DC_SLOT_EMPTY_RAW);
-            atomic_init(&t->sets[s].slots[w].meta, 0ULL);
+            atomic_init(&sets[s].slots[w].handle, DC_SLOT_EMPTY_RAW);
+            atomic_init(&sets[s].slots[w].meta, 0ULL);
         }
     }
+    t->sets = sets;
+    t->num_sets = num_sets;
+    t->ways = ways;
     return true;
 }
 
@@ -143,7 +144,7 @@ uint64_t dc_cache_set_swar_mask(
         return (~(((x & SWAR_LO8) + SWAR_LO8) | x)) & SWAR_HI8;
     }
     *out_shift = 0u;
-    return (ways >= 64u) ? UINT64_MAX : ((1ULL << ways) - 1ULL);
+    return (ways >= 64u) ? UINT64_MAX : ((1ULL << (ways & 63u)) - 1ULL);
 }
 
 static void update_lane_tags(dc_cache_set_t *set, uint64_t mask, uint64_t val_shifted) {

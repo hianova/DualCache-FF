@@ -45,11 +45,13 @@ bool dc_timer_wheel_init(
     w->free_head = WHEEL_NONE;
     memset(w->l0, 0xFF, sizeof(w->l0)); memset(w->l1, 0xFF, sizeof(w->l1));
     if (fixed_cap) {
+        dc_wheel_slot_meta_t *meta = (dc_wheel_slot_meta_t *)calloc(fixed_cap, sizeof(*meta));
+        uint8_t *payloads = (uint8_t *)calloc(fixed_cap, pay_sz);
+        if (!meta || !payloads) { free(meta); free(payloads); return false; }
+        for (size_t i = 0; i < fixed_cap; i++) meta[i] = (dc_wheel_slot_meta_t){ 0ULL, 1u, WHEEL_NONE, WHEEL_NONE, TIER_FREE, 0u };
         w->slots_cap = fixed_cap;
-        w->meta = (dc_wheel_slot_meta_t *)calloc(fixed_cap, sizeof(*w->meta));
-        w->payloads = (uint8_t *)calloc(fixed_cap, pay_sz);
-        if (!w->meta || !w->payloads) { free(w->meta); free(w->payloads); return false; }
-        for (size_t i = 0; i < fixed_cap; i++) w->meta[i] = (dc_wheel_slot_meta_t){ 0ULL, 1u, WHEEL_NONE, WHEEL_NONE, TIER_FREE, 0u };
+        w->meta = meta;
+        w->payloads = payloads;
     }
     return true;
 }
