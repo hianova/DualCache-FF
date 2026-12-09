@@ -9,11 +9,13 @@ LEAN ?= $(shell command -v lean || echo $(HOME)/.elan/bin/lean)
 LEANCHECKER ?= $(shell command -v leanchecker || echo $(HOME)/.elan/bin/leanchecker)
 PYTHON ?= python3
 AUDITOR ?= $(shell command -v auditor || echo $(HOME)/.local/bin/auditor)
+JOBS ?= 4
 
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
 BUILD_LEAN := $(abspath $(BUILD_DIR)/lean)
 OLEANS := $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean $(BUILD_LEAN)/DualCache/Wave5Cert.olean $(BUILD_LEAN)/DualCache.olean
+LEAN_CHECKS := $(BUILD_LEAN)/DualCache/Theory.checked $(BUILD_LEAN)/DualCache/V5Theorems.checked $(BUILD_LEAN)/DualCache/Wave5Cert.checked $(BUILD_LEAN)/DualCache.checked
 
 LIB_SRCS := csrc/dc_slab.c csrc/dc_tiers.c csrc/dc_engine.c csrc/dc_radix.c csrc/dc_timer.c csrc/dc_cold_tier.c
 LIB_OBJS := $(patsubst csrc/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
@@ -21,7 +23,7 @@ LIB_OUT := $(BUILD_DIR)/libdualcache.a
 CLI_OUT := $(BUILD_DIR)/dualcache_cli
 TEST_OUT := $(BUILD_DIR)/dc_tests
 
-.PHONY: all build lean test oracle audit verify-all clean
+.PHONY: all build lean fast-lean test oracle audit verify verify-all fast-verify clean
 
 all: build test
 
@@ -42,10 +44,20 @@ $(TEST_OUT): tests/dc_tests.c $(LIB_OUT) include/dc_prim.h include/dualcache.h
 
 build: $(LIB_OUT) $(CLI_OUT) $(TEST_OUT)
 
+$(BUILD_LEAN)/DualCache/%.checked: $(BUILD_LEAN)/DualCache/%.olean
+	LEAN_PATH="$(BUILD_LEAN)" $(LEANCHECKER) DualCache.$* && touch $@
+
+$(BUILD_LEAN)/DualCache.checked: $(BUILD_LEAN)/DualCache.olean
+	LEAN_PATH="$(BUILD_LEAN)" $(LEANCHECKER) DualCache && touch $@
+
+fast-lean: $(LEAN_CHECKS)
+	@echo "[GATE hygiene] Ensuring zero sorry / axiom / native_decide..."
+	@! grep -rnE '\b(sorry|axiom|native_decide|set_option)\b' DualCache DualCache.lean
+	@echo "[PASS] Pure-Init Lean 4 proofs verified (incremental)."
+
 lean: $(OLEANS)
 	@echo "[GATE leanchecker] Verifying DualCache.olean & DualCache.Wave5Cert..."
-	LEAN_PATH="$(BUILD_LEAN)" $(LEANCHECKER) DualCache
-	LEAN_PATH="$(BUILD_LEAN)" $(LEANCHECKER) DualCache.Wave5Cert
+	@printf '%s\n' DualCache DualCache.Wave5Cert | xargs -P $(JOBS) -I {} sh -c 'LEAN_PATH="$(BUILD_LEAN)" "$(LEANCHECKER)" "$$1" || exit 255' _ {}
 	@echo "[GATE hygiene] Ensuring zero sorry / axiom / native_decide..."
 	@! grep -rnE '\b(sorry|axiom|native_decide|set_option)\b' DualCache DualCache.lean
 	@echo "[PASS] Pure-Init Lean 4 proofs verified."
@@ -76,8 +88,13 @@ oracle: build
 audit: build
 	$(AUDITOR) scan -C . --bugs
 
+verify: verify-all
+
 verify-all: lean build test oracle audit
 	@echo "[ALL GATES PASSED] DualCache-FF v6.0.0 C17 verification complete."
+
+fast-verify: fast-lean build test oracle audit
+	@echo "[ALL GATES PASSED] DualCache-FF v6.0.0 C17 verification complete (incremental fast-verify)."
 
 clean:
 	rm -rf $(BUILD_DIR)
