@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(DC_NO_NEON)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON) && !defined(DC_NO_NEON)
 #include <arm_neon.h>
 #define DC_HAS_NEON 1
 #else

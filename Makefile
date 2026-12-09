@@ -3,6 +3,7 @@
 CC ?= cc
 AR ?= ar
 CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iinclude -I../FLOW/sdk
+GPR_CFLAGS := $(CFLAGS) -mgeneral-regs-only -fno-jump-tables
 LDFLAGS := -lpthread -lm
 
 LEAN ?= $(shell command -v lean || echo $(HOME)/.elan/bin/lean)
@@ -29,6 +30,18 @@ all: build test
 
 $(OBJ_DIR):
 	@mkdir -p $(OBJ_DIR)
+
+$(OBJ_DIR)/dc_tiers.o: csrc/dc_tiers.c include/dc_prim.h include/dualcache.h | $(OBJ_DIR)
+	$(CC) $(GPR_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/dc_engine.o: csrc/dc_engine.c include/dc_prim.h include/dualcache.h | $(OBJ_DIR)
+	$(CC) $(GPR_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/dc_radix.o: csrc/dc_radix.c include/dc_prim.h include/dualcache.h | $(OBJ_DIR)
+	$(CC) $(GPR_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/dc_timer.o: csrc/dc_timer.c include/dc_prim.h include/dualcache.h | $(OBJ_DIR)
+	$(CC) $(GPR_CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/%.o: csrc/%.c include/dc_prim.h include/dualcache.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
