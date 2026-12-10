@@ -2,7 +2,9 @@
 
 CC ?= cc
 AR ?= ar
-CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iinclude -I../FLOW/sdk
+INFO_DIR ?= ../INFO
+INFO_LIB := $(INFO_DIR)/build/libinfo.a
+CFLAGS := -std=c17 -O2 -Wall -Wextra -Werror -Iinclude -I../FLOW/sdk -I$(INFO_DIR)/include
 GPR_CFLAGS := $(CFLAGS) -mgeneral-regs-only -fno-jump-tables
 LDFLAGS := -lpthread -lm
 
@@ -18,7 +20,7 @@ BUILD_LEAN := $(abspath $(BUILD_DIR)/lean)
 OLEANS := $(BUILD_LEAN)/DualCache/Theory.olean $(BUILD_LEAN)/DualCache/V5Theorems.olean $(BUILD_LEAN)/DualCache/Wave5Cert.olean $(BUILD_LEAN)/DualCache.olean
 LEAN_CHECKS := $(BUILD_LEAN)/DualCache/Theory.checked $(BUILD_LEAN)/DualCache/V5Theorems.checked $(BUILD_LEAN)/DualCache/Wave5Cert.checked $(BUILD_LEAN)/DualCache.checked
 
-LIB_SRCS := csrc/dc_slab.c csrc/dc_tiers.c csrc/dc_engine.c csrc/dc_radix.c csrc/dc_timer.c csrc/dc_cold_tier.c
+LIB_SRCS := csrc/dc_slab.c csrc/dc_tiers.c csrc/dc_engine.c csrc/dc_radix.c csrc/dc_timer.c csrc/dc_cold_tier.c csrc/dc_kv_superpos.c
 LIB_OBJS := $(patsubst csrc/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
 LIB_OUT := $(BUILD_DIR)/libdualcache.a
 CLI_OUT := $(BUILD_DIR)/dualcache_cli
@@ -46,14 +48,17 @@ $(OBJ_DIR)/dc_timer.o: csrc/dc_timer.c include/dc_prim.h include/dualcache.h | $
 $(OBJ_DIR)/%.o: csrc/%.c include/dc_prim.h include/dualcache.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(INFO_LIB):
+	$(MAKE) -C $(INFO_DIR) build/libinfo.a
+
 $(LIB_OUT): $(LIB_OBJS)
 	$(AR) rcs $@ $^
 
-$(CLI_OUT): csrc/dc_cli.c $(LIB_OUT) include/dc_prim.h include/dualcache.h
-	$(CC) $(CFLAGS) $< $(LIB_OUT) $(LDFLAGS) -o $@
+$(CLI_OUT): csrc/dc_cli.c $(LIB_OUT) $(INFO_LIB) include/dc_prim.h include/dualcache.h include/dc_kv_superpos.h
+	$(CC) $(CFLAGS) $< $(LIB_OUT) $(INFO_LIB) $(LDFLAGS) -o $@
 
-$(TEST_OUT): tests/dc_tests.c $(LIB_OUT) include/dc_prim.h include/dualcache.h
-	$(CC) $(CFLAGS) $< $(LIB_OUT) $(LDFLAGS) -o $@
+$(TEST_OUT): tests/dc_tests.c $(LIB_OUT) $(INFO_LIB) include/dc_prim.h include/dualcache.h include/dc_kv_superpos.h
+	$(CC) $(CFLAGS) $< $(LIB_OUT) $(INFO_LIB) $(LDFLAGS) -o $@
 
 build: $(LIB_OUT) $(CLI_OUT) $(TEST_OUT)
 
@@ -94,12 +99,14 @@ $(BUILD_LEAN)/DualCache.olean: DualCache.lean $(BUILD_LEAN)/DualCache/Theory.ole
 test: build
 	./$(TEST_OUT)
 	./$(CLI_OUT) selftest
+	./$(CLI_OUT) kv-superpos-bench
 
 oracle: build
 	$(PYTHON) oracles/verify_dualcache_oracle.py
 
 audit: build
 	$(AUDITOR) scan -C . --bugs
+	$(AUDITOR) bug csrc/dc_kv_superpos.c -Iinclude -I../FLOW/sdk -I$(INFO_DIR)/include --check-nsw --strict
 
 verify: verify-all
 

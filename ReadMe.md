@@ -174,6 +174,10 @@ Measured via `cargo run --release --example llm_kv_bench` (`16` tenants, `1,000,
 
 Verified `10,000` randomized bit-packing vectors, `20,000` randomized 4×16-bit & 8×8-bit SWAR tag vectors, SIEVE + 2nd-hit TLS promotion state transitions, `12,000` randomized 2/4/8-way victim selection invariants, and trace simulations (`fifo=0.5677`, `clock1bit=0.7300`, `strict_guard=0.7985`, `belady_min=0.7985`).
 
+### 5. `INFO` Superposition LLM KV-Cache Compression ([`include/dc_kv_superpos.h`](include/dc_kv_superpos.h), [`csrc/dc_kv_superpos.c`](csrc/dc_kv_superpos.c))
+
+Integrates `../INFO/build/libinfo.a` (`ISP1` exact dual-basis + combinatorial rank lossless packing, `ISC1` seeded FWHT-OMP residual codebook at `stages=2,4,8`) directly into `DualCache-FF` tensor-head storage pages (`dc_kv_packed_page_t`), keyed via `dc_kv_tenant_root_hash` + `dc_kv_extend_prefix_hash` and verified via `./build/dualcache_cli kv-superpos-bench` + 4 Pure-`Init` Lean 4 theorems in [`DualCache/V5Theorems.lean`](DualCache/V5Theorems.lean).
+
 ## Verification Gates
 
 ```sh

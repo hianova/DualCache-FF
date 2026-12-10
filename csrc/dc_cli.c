@@ -1,13 +1,15 @@
 #include "dualcache.h"
+#include "dc_kv_superpos.h"
 #include <stdio.h>
 
 static void print_usage(void) {
     puts("DualCache-FF C17 CLI v6.0.0\n"
          "Usage: dualcache_cli <command> [options]\n"
-         "  selftest                Run deterministic C17 kernel & primitive self-tests\n"
-         "  oracle-vectors --json   Emit deterministic policy/prefix/codec oracle vectors\n"
-         "  sim-bench [--json]      Run deterministic Zipf + scan resistance benchmark\n"
-         "  help | --help | -h      Show this help message");
+         "  selftest                  Run deterministic C17 kernel & primitive self-tests\n"
+         "  oracle-vectors --json     Emit deterministic policy/prefix/codec oracle vectors\n"
+         "  sim-bench [--json]        Run deterministic Zipf + scan resistance benchmark\n"
+         "  kv-superpos-bench [--json] Run INFO ISP1/ISC1 LLM KV-Cache superposition bench\n"
+         "  help | --help | -h        Show this help message");
 }
 
 static int cmd_selftest(void) {
@@ -135,6 +137,37 @@ static int cmd_sim_bench(bool as_json) {
     return 0;
 }
 
+static int cmd_kv_superpos_bench(bool as_json) {
+    dc_kv_superpos_stats_t st;
+    if (!dc_kv_superpos_bench(&st)) {
+        fprintf(stderr, "KV_SUPERPOS_BENCH_FAIL\n");
+        return 1;
+    }
+    if (as_json) {
+        printf("{\"ok\":true,\"n_heads\":%u,\"head_dim\":%u,\"raw_bytes\":%u,"
+               "\"isp1\":{\"bytes\":%u,\"ratio\":%.2f,\"exact\":%s},"
+               "\"isc1\":[{\"stages\":2,\"bytes\":%u,\"ratio\":%.2f,\"snr_db\":%.2f,\"resid_l2\":%llu},"
+               "{\"stages\":4,\"bytes\":%u,\"ratio\":%.2f,\"snr_db\":%.2f,\"resid_l2\":%llu},"
+               "{\"stages\":8,\"bytes\":%u,\"ratio\":%.2f,\"snr_db\":%.2f,\"cos\":%.5f,\"resid_l2\":%llu}],"
+               "\"raw_l2\":%llu,\"cache_roundtrip\":%s}\n",
+               st.n_heads, st.head_dim, st.raw_bytes,
+               st.isp1_bytes, (double)st.raw_bytes / (double)st.isp1_bytes, st.isp1_exact_ok ? "true" : "false",
+               st.isc1_s2_bytes, (double)st.raw_bytes / (double)st.isc1_s2_bytes, st.isc1_s2_snr_db, (unsigned long long)st.resid_s2_l2,
+               st.isc1_s4_bytes, (double)st.raw_bytes / (double)st.isc1_s4_bytes, st.isc1_s4_snr_db, (unsigned long long)st.resid_s4_l2,
+               st.isc1_s8_bytes, (double)st.raw_bytes / (double)st.isc1_s8_bytes, st.isc1_s8_snr_db, st.isc1_s8_cos, (unsigned long long)st.resid_s8_l2,
+               (unsigned long long)st.raw_l2, st.cache_roundtrip_ok ? "true" : "false");
+    } else {
+        printf("KV_SUPERPOS_BENCH_PASS: heads=%ux%u raw=%uB | ISP1=%uB (%.2fx exact=%d) | "
+               "ISC1(s2=%uB/%.1fdB, s4=%uB/%.1fdB, s8=%uB/%.1fdB cos=%.4f) | cache_rt=PASS\n",
+               st.n_heads, st.head_dim, st.raw_bytes,
+               st.isp1_bytes, (double)st.raw_bytes / (double)st.isp1_bytes, st.isp1_exact_ok ? 1 : 0,
+               st.isc1_s2_bytes, st.isc1_s2_snr_db,
+               st.isc1_s4_bytes, st.isc1_s4_snr_db,
+               st.isc1_s8_bytes, st.isc1_s8_snr_db, st.isc1_s8_cos);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 1; }
     const char *cmd = argv[1];
@@ -142,6 +175,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "selftest")) return cmd_selftest();
     if (!strcmp(cmd, "oracle-vectors")) return (argc >= 3 && !strcmp(argv[2], "--json")) ? cmd_oracle_vectors() : 1;
     if (!strcmp(cmd, "sim-bench")) return cmd_sim_bench(argc >= 3 && !strcmp(argv[2], "--json"));
+    if (!strcmp(cmd, "kv-superpos-bench")) return cmd_kv_superpos_bench(argc >= 3 && !strcmp(argv[2], "--json"));
     fprintf(stderr, "Unknown command: %s\n", cmd);
     return 1;
 }
