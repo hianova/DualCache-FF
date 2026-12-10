@@ -35,15 +35,15 @@ RwLock + LPM)  (gen-tagged tokens)    ColdTierStore              (0 idle wakeups
 
 ## Extension Modules (Radix, Timer Wheel & Cold Tier)
 
-1. **Multi-Tenant Prefix-Tree KV-Cache ([`src/radix.rs`](src/radix.rs))**:
+1. **Multi-Tenant Prefix-Tree KV-Cache (`src/radix.rs`)**:
    - Unconditional `#![no_std]` primitives: `can_evict_node`, `attach_child_ref`, `detach_child_ref`, `attach_pin`, `detach_pin`, `RadixNodeId`, `RadixNode`.
    - `alloc`: `PrefixMatch`, `RadixPrefixTree` with longest-prefix matching (`longest_prefix_match`), parent-child refcounting (`child_refs > 0` prevents ancestor eviction while descendants stay resident), and leaf-to-root release (`release_branch_leaf_to_root`, `evict_unpinned_leaves`).
    - `std`: Concurrent `RadixKvCache` / `DefaultRadixKvCache` backed by `PrefixKvCache` (`SharedPrefix` pinning, `Decode` lookahead, `PrefillBurst` ephemeral scan guard, `match_and_pin_prefix`).
-2. **2-Level Hierarchical Hashed Timer Wheel & TTL Cache ([`src/timer_wheel.rs`](src/timer_wheel.rs))**:
+2. **2-Level Hierarchical Hashed Timer Wheel & TTL Cache (`src/timer_wheel.rs`)**:
    - Unconditional `#![no_std]` primitives: `DEFAULT_L0_BUCKETS` (`64`), `DEFAULT_L1_BUCKETS` (`64`), `is_deadline_eligible`, `is_token_generation_live`, `TimerToken`, and zero-alloc `FixedTimerWheel<T, SLOTS, L0, L1>` using `no_std_tool::CachePadded`.
    - `alloc`: `WheelToken`, `TimerWheel` (O(1) L0/L1 `u64` bitmaps + `BTreeMap` overflow beyond `4,096` ticks), and concurrent `TtlDualCache` / `TtlTlsHandle` / `TtlValue` with zero-atomic lazy expiry on TLS reads plus active `sweep_expired`.
-   - Deadline-aware [`src/daemon.rs`](src/daemon.rs): `CacheDaemon::spawn_with_timeout` (`thread::park_timeout` when a deadline is armed, `thread::park()` when `None` for `0.0` idle wakeups/sec) and `CacheDaemon::unpark_after`.
-3. **Cold-Tier Lossless & Quantized Codecs ([`src/cold_tier.rs`](src/cold_tier.rs))**:
+   - Deadline-aware `src/daemon.rs`: `CacheDaemon::spawn_with_timeout` (`thread::park_timeout` when a deadline is armed, `thread::park()` when `None` for `0.0` idle wakeups/sec) and `CacheDaemon::unpark_after`.
+3. **Cold-Tier Lossless & Quantized Codecs (`src/cold_tier.rs`)**:
    - Unconditional `#![no_std]` math helpers: `minimal_bit_width`, `bit_packed_byte_len`, `slice_min_max_u64`, `frame_of_reference_width`, `unpack_u64_from_bytes`, `QuantBits` (`Int4`, `Int8`), `abs_f32`, `slice_max_abs_f32`, `quantize_scale`, `round_nearest_ties_away_i32`, `quantize_scalar_sym`, `dequantize_scalar_sym`, `quantize_error_bound`.
    - `alloc`: `BitPackedU64Page` (Frame-of-Reference + minimal `bit_width` with O(1) `get`), `LosslessFloatPage` / `LosslessFloat32Page` (bit-exact IEEE-754 Gorilla XOR compression), `QuantizedKvPage` (INT4 nibble-packed & INT8 symmetric quantization bounded by `scale / 2`), `ColdPage`, `ColdValue` (`KvInt4PageData`, `KvInt8PageData`), `ColdTierStats`, and `ColdTierStore`.
 
