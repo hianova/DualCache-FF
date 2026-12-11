@@ -9,8 +9,8 @@
 ## 0. 一鍵重現所有實測數據
 
 ```bash
-make -C /Users/kuangtalin/Documents/DualCache-FF/research/probes clean && \
-make -C /Users/kuangtalin/Documents/DualCache-FF/research/probes run-all
+make -C ./research/probes clean && \
+make -C ./research/probes run-all
 ```
 
 ---
